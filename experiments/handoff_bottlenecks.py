@@ -12,6 +12,7 @@ import sys
 import tarfile
 import uuid
 
+from cluster import Topology
 from run import ROOT
 
 
@@ -70,6 +71,51 @@ def peak_suites(repetitions: int):
         fixed_handoff=dict(fixed["fixed_handoff"], leader_crash_ms=2000))
 
 
+
+def recovery_suites(repetitions: int, victim: int):
+    fixed = json.loads((ROOT / "experiments/suites/fixed-handoff-push.json").read_text())
+    fixed.update(workers=[4], outstanding=[16], prepared_window=64,
+                 handoff_inflight_window=256, handoff_marker_batch=16,
+                 replication_batch=16, handoff_recovery_trace=True,
+                 duration_seconds=5, repetitions=repetitions)
+    workloads = {
+        "uniform": dict(locks=1000, distributions=["uniform"], critical_section_ops=0),
+        "zipf": dict(locks=1000, distributions=["zipf_0.99"], critical_section_ops=0),
+        "hot-write": dict(locks=1, distributions=["uniform"], workers=[2],
+                          outstanding=[4], critical_section_ops=1),
+    }
+    scenarios = {
+        "none": {},
+        "client": dict(client_crash_ms=2000, victim=victim),
+        "follower": dict(follower_crash_ms=2000),
+        "leader": dict(leader_crash_ms=2000),
+        "client-then-leader": dict(client_crash_ms=1750, leader_crash_ms=2000, victim=victim),
+        "leader-then-client": dict(leader_crash_ms=2000, client_crash_ms=2250, victim=victim),
+        "overlap": dict(leader_crash_ms=2000, client_crash_ms=2020, victim=victim),
+    }
+
+    def setup(name, group, workload, scenario, *, lease=50, faults=None, **settings):
+        injection = scenarios[scenario] if faults is None else faults
+        timing = dict(fixed["fixed_handoff"], **injection, lease_us=lease * 1000)
+        suite = {**fixed, **workloads[workload], **settings, "fixed_handoff": timing}
+        suite["recovery_study"] = dict(group=group, workload=workload, scenario=scenario)
+        return name, suite
+
+    for workload, scenario in itertools.product(workloads, scenarios):
+        yield setup(f"{workload}-{scenario}", "scenarios", workload, scenario)
+    for scenario, lease in itertools.product(("client", "leader"), (10, 150)):
+        yield setup(f"zipf-{scenario}-lease-{lease}ms", "lease", "zipf", scenario, lease=lease)
+    for history_ms in (1500, 5000):
+        yield setup(f"zipf-leader-history-{history_ms}ms", "history", "zipf", "leader",
+                    faults=dict(leader_crash_ms=history_ms))
+    for scenario in ("none", "leader"):
+        for outstanding in (4, 32):
+            yield setup(f"zipf-{scenario}-load-{outstanding * 20}", "load", "zipf", scenario,
+                        outstanding=[outstanding])
+        yield setup(f"zipf-{scenario}-publication-8", "publication", "zipf", scenario,
+                    replication_batch=8)
+
+
 def run_one(argv: list[str], log: Path, runs: set[Path]) -> bool:
     with log.open("w", encoding="utf-8") as output, subprocess.Popen(
         argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -90,8 +136,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, default=ROOT / "experiments/topologies/apt8.json")
     parser.add_argument("--repetitions", type=int, default=3)
-    parser.add_argument("--campaign", choices=("bottlenecks", "peak"), default="bottlenecks",
-                        help="Choose the original bottleneck sweep or the optimized lock comparison")
+    parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery"), default="bottlenecks",
+                        help="Choose a bottleneck, peak-throughput, or recovery sweep")
     parser.add_argument("--ssh-user")
     parser.add_argument("--identity")
     parser.add_argument("--skip-setup", action="store_true",
@@ -107,6 +153,18 @@ def main() -> int:
             command.extend(("--" + option.replace("_", "-"), value))
     if args.dry_run:
         command.append("--dry-run")
+    if args.campaign == "recovery":
+        topo = Topology.load(args.topology)
+        if len(topo.replicas) != 3 or len(topo.clients) != 5:
+            parser.error("the recovery study requires three replicas and five clients")
+        selected = recovery_suites(args.repetitions, topo.clients[-1])
+        if not args.dry_run:
+            try:
+                import matplotlib
+            except ImportError:
+                parser.error("install matplotlib for recovery plots: python3 -m pip install --user matplotlib")
+    else:
+        selected = (peak_suites if args.campaign == "peak" else suites)(args.repetitions)
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = ROOT / "results" / f"handoff-{args.campaign}-{stamp}-{uuid.uuid4().hex[:8]}"
@@ -118,8 +176,7 @@ def main() -> int:
         if not args.skip_setup and not run_one([*command, "--smoke"], output / "smoke.log", runs):
             failed.append("smoke")
             return 1
-        selected = peak_suites if args.campaign == "peak" else suites
-        for name, suite in selected(args.repetitions):
+        for name, suite in selected:
             suite_file = output / f"{name}.json"
             suite_file.write_text(json.dumps(dict(suite, name=name), indent=2) + "\n")
             print(f"CAMPAIGN {name}", flush=True)
@@ -128,6 +185,14 @@ def main() -> int:
             if not run_one(argv, output / f"{name}.log", runs):
                 failed.append(name)
     finally:
+        if args.campaign == "recovery" and not args.dry_run and runs:
+            try:
+                from plot_recovery import render
+                render(runs, output / "plots")
+            except Exception as error:
+                failed.append("plots")
+                (output / "plot-error.txt").write_text(str(error) + "\n")
+                print(f"PLOT_FAILED {error}", file=sys.stderr, flush=True)
         (output / "campaign.json").write_text(
             json.dumps({"failed_suites": failed, "dry_run": args.dry_run}, indent=2) + "\n")
         with tarfile.open(bundle, "w:gz") as archive:

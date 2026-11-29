@@ -170,6 +170,7 @@ class RecoveryControl(_CrashControl):
             "mode": "preconnected_tcp",
             "configured_delay_ms": self.delay_ms,
             "failed": old, "replacement": replacement,
+            "kill_unix_ns": event["kill_unix_ns"], "exit_unix_ns": event["exit_unix_ns"],
             "leader_timer_actual_ns": killed - start,
             "leader_kill_syscall_ns": returned - killed,
             "leader_exit_wait_ns": exited - returned,
@@ -179,13 +180,12 @@ class RecoveryControl(_CrashControl):
         }
 
 
-class ClientCrashControl(_CrashControl):
-    """Inject one client crash without notifying the lock protocol."""
+class VictimCrashControl(_CrashControl):
+    """Inject a crash without notifying the lock protocol."""
 
-    def __init__(self, address, victim, delay_ms, timeout):
-        self.victim = victim
-        super().__init__(address, (victim,), delay_ms, timeout,
-                         "HANDOFF_CLIENT_STARTED")
+    def __init__(self, address, victim, delay_ms, timeout, role, start_marker):
+        super().__init__(address, (victim,), delay_ms, timeout, start_marker)
+        self.role = role
 
     def crash(self):
         event, _ = self._await_crash()
@@ -194,14 +194,25 @@ class ClientCrashControl(_CrashControl):
         returned = event["kill_returned_ns"]
         exited = event["exit_observed_ns"]
         return {
-            "mode": "client_preconnected_tcp",
-            "failed": self.victim,
+            "mode": f"{self.role}_preconnected_tcp",
+            "failed": self.participants[0],
             "configured_delay_ms": self.delay_ms,
             "returncode": event["returncode"],
-            "client_timer_actual_ns": killed - start,
-            "client_kill_syscall_ns": returned - killed,
-            "client_exit_wait_ns": exited - returned,
+            "kill_unix_ns": event["kill_unix_ns"], "exit_unix_ns": event["exit_unix_ns"],
+            f"{self.role}_timer_actual_ns": killed - start,
+            f"{self.role}_kill_syscall_ns": returned - killed,
+            f"{self.role}_exit_wait_ns": exited - returned,
         }
+
+
+class ClientCrashControl(VictimCrashControl):
+    def __init__(self, address, victim, delay_ms, timeout):
+        super().__init__(address, victim, delay_ms, timeout, "client", "HANDOFF_CLIENT_STARTED")
+
+
+class FollowerCrashControl(VictimCrashControl):
+    def __init__(self, address, victim, delay_ms, timeout):
+        super().__init__(address, victim, delay_ms, timeout, "follower", "READY node=")
 
 
 def observe_start(proc, log, timeout, marker=b"MU_SERVICE_STARTED"):
@@ -253,6 +264,7 @@ def supervise(host, port, token, node, folder, timeout, argv,
                 time.sleep(remaining)
             if proc.poll() is not None:
                 raise RuntimeError("victim exited before scheduled crash")
+            kill_wall = time.time_ns()
             killed = time.monotonic_ns()
             proc.kill()
             returned = time.monotonic_ns()
@@ -262,11 +274,13 @@ def supervise(host, port, token, node, folder, timeout, argv,
             # the trial if kernel exit stalls.
             code = proc.wait()
             exited = time.monotonic_ns()
+            exit_wall = time.time_ns()
             if code != -signal.SIGKILL:
                 raise RuntimeError("victim did not exit by SIGKILL")
             channel.send({"kind": "crashed", "node": node, "returncode": code,
                           "start_observed_ns": start, "kill_requested_ns": killed,
-                          "kill_returned_ns": returned, "exit_observed_ns": exited})
+                          "kill_returned_ns": returned, "exit_observed_ns": exited,
+                          "kill_unix_ns": kill_wall, "exit_unix_ns": exit_wall})
         else:
             # No signal is accepted until the controller confirms leader exit.
             if channel.receive() != {"kind": "promote"} or proc.poll() is not None:
@@ -311,7 +325,8 @@ def main():
     ap.add_argument("--node", type=int, required=True)
     ap.add_argument("--folder", required=True)
     ap.add_argument("--timeout", type=float, required=True)
-    ap.add_argument("--start-marker", choices=("MU_SERVICE_STARTED", "HANDOFF_SERVICE_STARTED", "HANDOFF_CLIENT_STARTED"),
+    ap.add_argument("--start-marker", choices=("MU_SERVICE_STARTED", "HANDOFF_SERVICE_STARTED",
+                                                              "HANDOFF_CLIENT_STARTED", "READY node="),
                     default="MU_SERVICE_STARTED")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args()

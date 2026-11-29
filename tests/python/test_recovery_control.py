@@ -8,7 +8,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
-from recovery_control import ClientCrashControl, RecoveryControl
+from recovery_control import ClientCrashControl, FollowerCrashControl, RecoveryControl
 
 
 class TestRecoveryControl(unittest.TestCase):
@@ -105,6 +105,7 @@ class TestRecoveryControl(unittest.TestCase):
                     self.assertEqual(result["returncode"], -signal.SIGKILL)
                     self.assertGreaterEqual(result["client_timer_actual_ns"], 100_000_000)
                     self.assertGreaterEqual(result["client_exit_wait_ns"], 0)
+                    self.assertGreaterEqual(result["exit_unix_ns"], result["kill_unix_ns"])
                     self.assertNotIn("replacement", result)
                     _, err = p.communicate(timeout=10)
                     self.assertEqual(p.returncode, 0, err.decode(errors="replace"))
@@ -120,6 +121,26 @@ class TestRecoveryControl(unittest.TestCase):
                             p.communicate()
                     if p.stderr:
                         p.stderr.close()
+
+    def test_follower_crash_without_promotion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with FollowerCrashControl("127.0.0.1", 2, 50, 10) as control:
+                code = "import time; print('READY node=2', flush=True); time.sleep(30)"
+                argv = control.agent_command(2, directory, [sys.executable, "-u", "-c", code])
+                with subprocess.Popen(argv, cwd=ROOT, stderr=subprocess.PIPE) as process:
+                    try:
+                        control.arm()
+                        result = control.crash()
+                        self.assertEqual(result["mode"], "follower_preconnected_tcp")
+                        self.assertEqual(result["failed"], 2)
+                        self.assertEqual(result["returncode"], -signal.SIGKILL)
+                        self.assertNotIn("replacement", result)
+                        _, error = process.communicate(timeout=5)
+                        self.assertEqual(process.returncode, 0, error.decode())
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            process.wait(timeout=5)
 
     def test_reject_invalid_membership(self):
         with self.assertRaises(ValueError):

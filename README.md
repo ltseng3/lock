@@ -181,3 +181,45 @@ The multi-lane results measure scaling across keys with more leader workers.
 A full 16-acquisition publication uses two 128-byte inline payload WRITEs
 followed by one signaled frontier WRITE on each follower's RC QP. Takeover
 continues to recover records only through the published frontier.
+
+### Recovery stress sweep
+
+Install Matplotlib on the CloudLab controller if needed, then run the
+campaign. It performs one deploy, build, and smoke test before the sweep. The
+final `UPLOAD` line names a tar archive with plots, trial CSV, suite settings,
+manifests, and node and supervisor logs. Failed trials stay in the archive.
+
+```bash
+python3 -c 'import matplotlib' || python3 -m pip install --user matplotlib
+python3 -u experiments/handoff_bottlenecks.py --campaign recovery \\
+    --topology experiments/topologies/apt8.json
+```
+
+The default is 99 trials plus smoke. Pass `--repetitions 1` for 33 trials.
+The main matrix covers uniform and Zipf access over 1,000 empty-section
+locks and one hot lock with a protected WRITE. It runs no-fault controls,
+client-only, follower-only, leader-only, client then leader, leader then
+client, and closely spaced leader and client crashes. The follower test
+kills the designated standby. The witness remains available for the
+protected WRITE. Combined tests inject independent crashes with configured
+offsets. The archive records both actual SIGKILL timestamps, so the observed
+order can be checked.
+
+The Zipf parameter sweeps vary lease length (10, 50, 150 ms), leader crash
+time (1.5, 2, 5 s), offered load (80, 320, 640), and replication publication
+batch (8, 16). The clock-error and work bounds are held fixed at the testbed
+assumptions from the base suite.
+
+- Throughput plots show 10 ms completion buckets averaged over the surviving
+  clients before and after failure. They use real-time anchors to align
+  hosts approximately. The per-client promotion gap uses a local monotonic
+  clock.
+- The history plot shows prefix recovery, marker merge and copy, quiescence,
+  server recovery time, and the worst-client promotion gap by recovered entries.
+- The parameter plot shows median throughput and worst-client acquisition p99
+  with the observed trial range, plus per-trial leader recovery and client
+  interruption times. The trials CSV includes pre- and post-fault rates
+  using fixed windows and the actual injection timestamps.
+
+The plotter can be rerun with `python3 experiments/plot_recovery.py --output plots
+results/<run-directory> ...`. Pass the directories containing `suite.json`.

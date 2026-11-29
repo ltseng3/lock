@@ -9,7 +9,8 @@ sys.path.insert(0, str(ROOT / "experiments"))
 from cluster import Remote, Topology
 from unittest import mock
 import tempfile
-from run import cases, process_command, wait_for
+from run import cases, process_command, validate_fixed_handoff, wait_for
+from handoff_bottlenecks import recovery_suites
 
 class TestExperiment(unittest.TestCase):
     def setUp(self):
@@ -30,6 +31,21 @@ class TestExperiment(unittest.TestCase):
                     TimeoutError, r"ssh node 1 CMake build timed out after 30s\nconfigure"):
                 Remote("test-user").command(node, "cmake", operation="CMake build")
         self.assertEqual(run.call_args.kwargs["timeout"], 30)
+
+    def test_recovery_campaign_configs_and_trace_flags(self):
+        suites = dict(recovery_suites(1, 8))
+        self.assertEqual(len(suites), 33)
+        for suite in suites.values():
+            validate_fixed_handoff(self.topo, suite)
+            case = next(cases(suite))
+            for node in self.topo.nodes:
+                args = process_command(self.topo, node, suite, case)
+                self.assertEqual("--handoff-recovery-trace=1" in args, node.role == "client")
+        self.assertEqual(suites["uniform-follower"]["fixed_handoff"]["follower_crash_ms"], 2000)
+        invalid = suites["uniform-follower"].copy()
+        invalid["fixed_handoff"] = dict(invalid["fixed_handoff"], leader_crash_ms=2000)
+        with self.assertRaisesRegex(ValueError, "follower crash must run on its own"):
+            validate_fixed_handoff(self.topo, invalid)
 
     def test_ip_mapping_and_partition(self):
         self.assertEqual(len(self.topo.nodes), 8)

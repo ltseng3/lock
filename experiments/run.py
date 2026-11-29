@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 from cluster import Remote, Topology
-from recovery_control import ClientCrashControl, RecoveryControl
+from recovery_control import ClientCrashControl, FollowerCrashControl, RecoveryControl
 from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -58,7 +58,12 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
     marker_batch = suite.get("handoff_marker_batch", 1)
     if type(marker_batch) is not int or not 1 <= marker_batch <= 16:
         raise ValueError("handoff_marker_batch must be an integer in 1..16")
+    trace = suite.get("handoff_recovery_trace", False)
+    if type(trace) is not bool:
+        raise ValueError("handoff_recovery_trace must be a boolean")
     if config is None:
+        if trace:
+            raise ValueError("recovery traces require fixed Handoff")
         if marker_batch != 1:
             raise ValueError("marker batching requires fixed Handoff")
         return
@@ -75,7 +80,7 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("fixed Handoff lease must exceed twice the clock error plus the work bound")
     if config.get("policy", "push") not in ("push", "leader"):
         raise ValueError("fixed Handoff policy must be push or leader")
-    for key in ("leader_crash_ms", "client_crash_ms"):
+    for key in ("leader_crash_ms", "client_crash_ms", "follower_crash_ms"):
         delay = config.get(key)
         if delay is not None and (type(delay) is not int or
                 not 0 < delay < 1000 * (suite["warmup_seconds"] + suite["duration_seconds"])):
@@ -83,6 +88,9 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
     if config.get("client_crash_ms") is not None and (
             config.get("victim") not in topo.clients or len(topo.clients) < 2):
         raise ValueError("client crash requires a victim and at least one surviving client")
+    if config.get("follower_crash_ms") is not None and any(
+            config.get(key) is not None for key in ("leader_crash_ms", "client_crash_ms")):
+        raise ValueError("follower crash must run on its own")
 
 
 def process_command(topo: Topology, node, suite: dict, case: dict,
@@ -122,6 +130,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
         if node.role == "client":
             common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
+            if suite.get("handoff_recovery_trace", False):
+                common.append(arg("handoff-recovery-trace", 1))
     common += [
         arg("replicas", topo.server_ids()),
         arg("clients", topo.client_ids()),
@@ -200,7 +210,8 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
     leader_delay = fixed.get("leader_crash_ms")
     client_delay = fixed.get("client_crash_ms")
-    if leader_delay is None and client_delay is None:
+    follower_delay = fixed.get("follower_crash_ms")
+    if leader_delay is None and client_delay is None and follower_delay is None:
         remote.parallel(topo.nodes, lambda node: start_node(
             remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke)))
         wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
@@ -212,8 +223,11 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
     with ExitStack() as stack:
         leader = stack.enter_context(RecoveryControl(target, topo.replicas, leader_delay, timeout)) if leader_delay else None
         client = stack.enter_context(ClientCrashControl(target, fixed["victim"], client_delay, timeout)) if client_delay else None
+        follower = stack.enter_context(
+            FollowerCrashControl(target, topo.replicas[1], follower_delay, timeout)
+        ) if follower_delay else None
         participants = {}
-        for control in (leader, client):
+        for control in (leader, client, follower):
             if control:
                 participants.update((node, control) for node in control.participants)
 
@@ -227,7 +241,7 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
                 start_node(remote, node, remote_dir, name, argv)
 
         remote.parallel(topo.nodes, launch)
-        for control in (leader, client):
+        for control in (leader, client, follower):
             if control:
                 control.arm()
         # Run both timers concurrently. Either fault can happen first.
@@ -237,6 +251,8 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
                 events["leader"] = pool.submit(leader.crash_and_promote)
             if client:
                 events["client"] = pool.submit(client.crash)
+            if follower:
+                events["follower"] = pool.submit(follower.crash)
             injection = {kind: event.result() for kind, event in events.items()}
         return injection
 
@@ -262,6 +278,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     supervisors = (set(topo.replicas) if fixed.get("leader_crash_ms") else set())
     if fixed.get("client_crash_ms"):
         supervisors.add(fixed["victim"])
+    if fixed.get("follower_crash_ms"):
+        supervisors.add(topo.replicas[1])
     try:
         injection = launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke)
         if injection:
@@ -319,6 +337,13 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         record.get("latency_sample_capacity") != suite["latency_sample_capacity"] or
                         record["completed"] > record["latency_sample_capacity"]):
                     raise ValueError(f"invalid latency sample accounting from node {node_id}")
+                if suite.get("handoff_recovery_trace", False):
+                    trace = record.get("completion_trace", {})
+                    bins = trace.get("buckets", [])
+                    if (trace.get("bucket_ns") != 10_000_000 or not trace.get("start_unix_ns") or
+                            len(bins) != record["measurement_seconds"] * 100 or
+                            sum(bins) != record["completed"]):
+                        raise ValueError(f"invalid recovery trace from node {node_id}")
                 results.append(record)
             if "leader" in injection:
                 completed = sum(r.get("completed_after_promotion", 0) for r in results)
@@ -367,8 +392,11 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 manifest.setdefault("collection_errors", []).append(str(exc))
             finally:
                 control_pid = shlex.quote(folder + "/control.pid")
-                remote.command(node, f'if test -f {control_pid}; then kill "$(cat {control_pid})" 2>/dev/null || true; fi',
-                               check=False)
+                try:
+                    remote.command(node, f'if test -f {control_pid}; then kill "$(cat {control_pid})" 2>/dev/null || true; fi',
+                                   check=False)
+                except Exception as exc:
+                    manifest.setdefault("cleanup_errors", []).append(f"node {node_id}: {exc}")
         with ThreadPoolExecutor(max_workers=len(topo.nodes)) as pool:
             tasks = [(node, pool.submit(kill_node, remote, node, folder))
                      for node in topo.nodes]

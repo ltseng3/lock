@@ -41,6 +41,8 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         cfg_.lock_count > 1000)
         throw std::invalid_argument("invalid client window or lock count");
     cfg_.deadline.validate();
+    if (cfg_.recovery_trace && !cfg_.deadline.enabled())
+        throw std::invalid_argument("recovery traces require fixed-deadline Handoff");
     if (!cfg_.marker_batch || cfg_.marker_batch > rdma::kMaxInlineWordBatch ||
         (cfg_.marker_batch != 1 && !cfg_.deadline.enabled()))
         throw std::invalid_argument("marker batching requires fixed-deadline Handoff and a batch size in 1..16");
@@ -185,6 +187,10 @@ void ClientEngine::complete(size_t slot) {
     if (!op.skipped && op.begun >= measurement_begin_ && now <= measurement_end_) {
         latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
         ++completed_;
+        if (!trace_buckets_.empty()) {
+            const size_t bucket = nanos(now - measurement_begin_) / kTraceBucketNs;
+            ++trace_buckets_[std::min(bucket, trace_buckets_.size() - 1)];
+        }
         if (replacement_ && op.log_slot >= recovery_prefix_) {
             if (!completed_after_promotion_ && last_old_completion_ != Clock::time_point{})
                 promotion_gap_ns_ = nanos(now - last_old_completion_);
@@ -638,6 +644,10 @@ void ClientEngine::run() {
     }
     if (!barrier) throw std::runtime_error("client start barrier timeout");
     const auto start = Clock::now();
+    if (cfg_.recovery_trace) {
+        trace_start_unix_ns_ = HandoffDeadline::now() + cfg_.warmup_seconds * 1'000'000'000;
+        trace_buckets_.resize(cfg_.duration_seconds * (1'000'000'000 / kTraceBucketNs));
+    }
     if (cfg_.deadline.enabled()) std::cout << "HANDOFF_CLIENT_STARTED" << std::endl;
     measurement_begin_ = start + std::chrono::seconds(cfg_.warmup_seconds);
     measurement_end_ = measurement_begin_ + std::chrono::seconds(cfg_.duration_seconds);
@@ -737,6 +747,14 @@ void ClientEngine::print_result() {
                   << ",\"writes\":" << p.posted << ",\"posts\":" << p.posts
                   << ",\"cqes\":" << p.cqes << ",\"queue_peak\":" << p.queue_peak << "}";
     }
-    std::cout << "]}" << std::endl;
+    std::cout << "]";
+    if (!trace_buckets_.empty()) {
+        std::cout << ",\"completion_trace\":{\"start_unix_ns\":" << trace_start_unix_ns_
+                  << ",\"bucket_ns\":" << kTraceBucketNs << ",\"buckets\":[";
+        for (size_t i = 0; i < trace_buckets_.size(); ++i)
+            std::cout << (i ? "," : "") << trace_buckets_[i];
+        std::cout << "]}";
+    }
+    std::cout << "}" << std::endl;
 }
 } // namespace lock

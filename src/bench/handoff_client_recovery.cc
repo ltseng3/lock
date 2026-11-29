@@ -26,9 +26,7 @@ void ClientEngine::post_replica_markers() {
             try {
                 net_.write_inline(peer, request, offset, kMarkerTokenBase + p.posted + 1);
             } catch (const rdma::PeerUnavailable&) {
-                p.pending.clear();
-                p.completed = p.posted;
-                p.unavailable = true;
+                p.disable();
                 break;
             }
             ++p.posted;
@@ -65,9 +63,7 @@ bool ClientEngine::handle_fixed_control(const rdma::Completion& event) {
         handoffs_pending_.at(peer) = 0;
         if (node != cfg_.replicas.end()) {
             auto& p = replica_markers_.at(static_cast<size_t>(node - cfg_.replicas.begin()));
-            p.pending.clear();
-            p.completed = p.posted;
-            p.unavailable = true;
+            p.disable();
             if (cfg_.critical_section_ops && peer == cfg_.replicas.back())
                 throw std::runtime_error("protected data replica unavailable");
         }
@@ -96,6 +92,9 @@ bool ClientEngine::handle_fixed_control(const rdma::Completion& event) {
         if (replacement_) return true;
         replacement_ = peer;
         recovery_prefix_ = event.message.position;
+        // Takeover has fenced the original leader. Its inline marker WRs
+        // no longer consume client credits, even if their CQEs never arrive.
+        replica_markers_.front().disable();
         stop_sent_ = 0;
         server_stopped_ = false;
         // The replacement has resolved every possible old acquisition.

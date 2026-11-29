@@ -105,6 +105,11 @@ private:
         std::deque<std::pair<uint64_t, RequestId>> pending;
         uint64_t posted = 0, completed = 0;
         bool unavailable = false;
+        void disable() {
+            pending.clear();
+            completed = posted;
+            unavailable = true;
+        }
     };
     std::vector<ReplicaMarkers> replica_markers_;
     std::array<size_t, 256> handoffs_pending_{};

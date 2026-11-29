@@ -313,8 +313,11 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         record["completed"] > record["latency_sample_capacity"]):
                     raise ValueError(f"invalid latency sample accounting from node {node_id}")
                 results.append(record)
-            if "leader" in injection and not any(r.get("completed_after_promotion", 0) for r in results):
-                raise ValueError("no useful work completed after promotion")
+            if "leader" in injection:
+                completed = sum(r.get("completed_after_promotion", 0) for r in results)
+                if not completed:
+                    raise ValueError("no useful work completed after promotion")
+                manifest["recovery"]["completed_after_promotion"] = completed
             manifest["client_results"] = results
             if suite.get("profile_leader", False) and case["backend"] in ("mu", "handoff"):
                 prefix = ("LEADER_PROFILE " if case["backend"] == "mu"

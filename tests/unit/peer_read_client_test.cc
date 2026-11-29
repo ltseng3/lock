@@ -376,10 +376,66 @@ struct ClientEngineTestAccess {
         require(writes() == old_writes && e.skipped_ == 1 && e.ops_[0].retry_lock);
     }
 
+    static void test_promotion_drops_old_marker_destination() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.lock_count = 1;
+        cfg.critical_section_ops = 0;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        ClientEngine e(net, cfg);
+
+        auto& old = e.replica_markers_.front();
+        old.posted = e.marker_credit_;
+        for (size_t i = 0; i < e.marker_credit_; ++i)
+            old.pending.emplace_back(i, make_request_id(5, i + 1));
+        require(e.marker_backpressure() && !e.markers_drained());
+
+        auto ready = message(Kind::RecoveryReady, 2);
+        ready.position = 2 * e.marker_credit_;
+        e.handle(receive(ready));
+        // Promotion is sufficient. The old QP need not report failure or
+        // complete any old WRs before we can continue using the survivors.
+        require(e.leader() == 2 && !e.marker_backpressure() && e.markers_drained());
+        posted.clear();
+        const size_t count = 2 * e.marker_credit_ + 8;
+        e.measurement_begin_ = ClientEngine::Clock::now();
+        e.measurement_end_ = e.measurement_begin_ + std::chrono::minutes(1);
+        e.latency_samples_.prepare(count);
+        for (size_t i = 0; i < count; ++i) {
+            require(!e.marker_backpressure());
+            e.submit(0);
+            const auto id = e.ops_[0].request;
+            require(posted.back().peer == 2);
+            auto order = message(Kind::Order, 2, 0, id);
+            order.position = i;
+            order.value = ready.position + i;
+            e.handle(receive(order));
+            e.finish_empty_sections();
+
+            const size_t first = posted.size();
+            e.post_replica_markers();
+            require(posted.size() == first + 2);
+            for (size_t offset = 0; offset < 2; ++offset) {
+                const auto& copy = posted[first + offset];
+                require(copy.peer == 2 + offset && copy.inline_value == id);
+                e.handle(done(copy));
+            }
+            auto ack = message(Kind::ReleaseAck, 2, 0, id);
+            ack.position = i;
+            e.handle(receive(ack));
+        }
+        // A late old CQE cannot change the surviving replicas' credits.
+        e.handle({rdma::CompletionKind::Write, 1, ClientEngine::kMarkerTokenBase + 1});
+        require(e.completed_after_promotion_ == count && e.markers_drained());
+    }
+
     static void run() {
         test_empty_sections();
         test_retirement_gc();
         test_fixed_deadline_handoff();
+        test_promotion_drops_old_marker_destination();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

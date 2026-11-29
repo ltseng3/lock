@@ -79,7 +79,9 @@ for the lifetime of a trial, and the trial must fit in the registered log area.
 
 Use the experiment controller host in your topology. The first command tests
 the links and builds the branch on all hosts. The remaining commands reuse
-that deployment and write separate trial manifests.
+that deployment and write separate trial manifests. The runner prints per-node
+`DEPLOY` and `BUILD` progress before `PLAN`. The smoke executable checks
+RDMA connectivity without using any lease timing settings.
 
 ```bash
 cd ~/lock

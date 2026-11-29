@@ -463,7 +463,8 @@ def main() -> int:
         raise ValueError("suite replica count does not match topology")
     if not 1 <= suite.get("mu_lanes", 1) <= 8:
         raise ValueError("mu_lanes must be 1..8")
-    validate_fixed_handoff(topo, suite)
+    if not args.smoke:
+        validate_fixed_handoff(topo, suite)
     commit = sha()
     remote_dir = args.remote_dir or f"/tmp/lock-{commit[:12]}"
     if not remote_dir.startswith("/tmp/lock-"):
@@ -480,16 +481,29 @@ def main() -> int:
         json.dumps({"commit": commit, "remote_dir": remote_dir,
                     "controller_node_id": topo.controller_node_id,
                     "ssh_user": user}, indent=2) + "\n")
+    print(f"SETUP output={output_dir} deployment={remote_dir} controller={topo.controller_node_id}",
+          flush=True)
+
+    def setup(phase, node, action):
+        location = "local" if node.id == topo.controller_node_id else node.ssh_host
+        print(f"{phase} node={node.id} host={location} started", flush=True)
+        action(node)
+        print(f"{phase} node={node.id} host={location} done", flush=True)
+
     if not args.skip_deploy:
-        remote.parallel(topo.nodes, lambda n: remote.deploy(n, ROOT, remote_dir))
+        remote.parallel(topo.nodes, lambda n: setup(
+            "DEPLOY", n, lambda node: remote.deploy(node, ROOT, remote_dir)))
     if not args.skip_build:
         def build(node):
             cmd = (f"cd {shlex.quote(remote_dir)} && "
                    f"CXX=$(command -v g++-10 || command -v c++) "
                    f"cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLOCK_WITH_RDMA=ON "
                    f"&& cmake --build build -j 4")
-            remote.command(node, cmd)
-        remote.parallel(topo.nodes, build)
+            if args.smoke:
+                cmd += (" && (test -x build/lock_rdma_smoke || "
+                        "{ echo 'lock_rdma_smoke missing. Check the libibverbs development package.' >&2; exit 1; })")
+            remote.command(node, cmd, timeout=900, operation="CMake build")
+        remote.parallel(topo.nodes, lambda n: setup("BUILD", n, build))
     all_cases = [{}] if args.smoke else list(cases(suite))
     if args.only_backend and not args.smoke:
         all_cases = [c for c in all_cases if c["backend"] == args.only_backend]

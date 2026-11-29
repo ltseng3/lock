@@ -97,7 +97,8 @@ class Remote:
 
     def _ssh_options(self) -> list[str]:
         result = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-                  "-o", "ConnectTimeout=10"]
+                  "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+                  "-o", "ServerAliveCountMax=3"]
         if self.identity:
             result += ["-i", self.identity]
         return result
@@ -105,7 +106,8 @@ class Remote:
     def _target(self, node: Node) -> str:
         return f"{self.user}@{node.ssh_host}"
 
-    def command(self, node: Node, script: str, check: bool = True) -> str:
+    def command(self, node: Node, script: str, check: bool = True, *,
+                timeout: int = 30, operation: str = "command") -> str:
         if self._is_local(node):
             cmd = ["bash", "-lc", script]
             location = f"local node {node.id}"
@@ -116,14 +118,27 @@ class Remote:
         if self.dry_run:
             print("DRY RUN:", shlex.join(cmd))
             return ""
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        return self._run(cmd, f"{location} {operation}", timeout, check)
+
+    @staticmethod
+    def _run(cmd: list[str], operation: str, timeout: int, check: bool = True) -> str:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            # TimeoutExpired carries bytes even when subprocess.run uses text mode.
+            output = b"\n".join(part for part in (exc.stdout, exc.stderr) if part)
+            detail = output[-4096:].decode(errors="replace").strip()
+            raise TimeoutError(f"{operation} timed out after {timeout}s"
+                               + (f"\n{detail}" if detail else "")) from exc
         if check and proc.returncode:
-            raise RuntimeError(f"{location}: {proc.stderr.strip()} {proc.stdout.strip()}")
+            detail = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
+            raise RuntimeError(f"{operation} exited with status {proc.returncode}"
+                               + (f"\n{detail[-4096:]}" if detail else ""))
         return proc.stdout
 
     def deploy(self, node: Node, source: pathlib.Path, remote_dir: str) -> None:
-        self.command(node, f"mkdir -p {shlex.quote(remote_dir)}")
-        cmd = ["rsync", "-az", "--delete", "--exclude=.git", "--exclude=build",
+        self.command(node, f"mkdir -p {shlex.quote(remote_dir)}", operation="create deployment directory")
+        cmd = ["rsync", "-az", "--timeout=60", "--delete", "--exclude=.git", "--exclude=build",
                "--exclude=results", "--exclude=__pycache__"]
         if self._is_local(node):
             cmd += [f"{source}/", f"{remote_dir}/"]
@@ -133,7 +148,7 @@ class Remote:
         if self.dry_run:
             print("DRY RUN:", shlex.join(cmd))
             return
-        subprocess.run(cmd, check=True)
+        self._run(cmd, "rsync deployment", timeout=600)
 
     def collect(self, node: Node, remote_file: str, destination: pathlib.Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -148,7 +163,7 @@ class Remote:
         if self.dry_run:
             print("DRY RUN:", shlex.join(cmd))
             return
-        subprocess.run(cmd, check=True)
+        self._run(cmd, "collect log with scp", timeout=60)
 
     def parallel(self, nodes: tuple[Node, ...], fn) -> None:
         with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
@@ -157,4 +172,4 @@ class Remote:
                 try:
                     future.result()
                 except Exception as exc:
-                    raise RuntimeError(f"node {node.id}: {exc}") from exc
+                    raise RuntimeError(f"node {node.id} ({node.ssh_host}): {exc}") from exc

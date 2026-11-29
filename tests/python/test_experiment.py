@@ -1,5 +1,6 @@
 import json
 import pathlib
+import subprocess
 import sys
 import unittest
 
@@ -14,6 +15,21 @@ class TestExperiment(unittest.TestCase):
     def setUp(self):
         self.topo = Topology.load(ROOT / "experiments/topologies/apt8.json")
         self.suite = json.loads((ROOT / "experiments/suites/first.json").read_text())
+
+    def test_smoke_does_not_send_lease_settings(self):
+        suite = json.loads((ROOT / "experiments/suites/fixed-handoff-push.json").read_text())
+        command = process_command(self.topo, self.topo.by_id(4), suite, {}, smoke=True)
+        self.assertEqual(command[0], "./build/lock_rdma_smoke")
+        self.assertFalse(any(arg.startswith("--handoff-") for arg in command))
+
+    def test_remote_timeout_reports_stage_and_command_output(self):
+        node = self.topo.by_id(1)
+        failure = subprocess.TimeoutExpired(["ssh"], 30, output=b"configure reached this step")
+        with mock.patch("cluster.subprocess.run", side_effect=failure) as run:
+            with self.assertRaisesRegex(
+                    TimeoutError, r"ssh node 1 CMake build timed out after 30s\nconfigure"):
+                Remote("test-user").command(node, "cmake", operation="CMake build")
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
     def test_ip_mapping_and_partition(self):
         self.assertEqual(len(self.topo.nodes), 8)
@@ -183,7 +199,8 @@ class TestExperiment(unittest.TestCase):
         local = self.topo.by_id(4)
         other = self.topo.by_id(5)
         with mock.patch.object(remote, "command"), mock.patch(
-                "cluster.subprocess.run") as call:
+                "cluster.subprocess.run",
+                return_value=subprocess.CompletedProcess(["rsync"], 0, stdout="", stderr="")) as call:
             remote.deploy(local, pathlib.Path("/home/tsengle/lock"), "/tmp/lock-test")
             argv = call.call_args.args[0]
             self.assertEqual(argv[0], "rsync")

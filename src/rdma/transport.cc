@@ -570,6 +570,39 @@ bool Transport::write_inline(NodeId peer, uint64_t value, size_t offset,
     unsignaled = signaled ? 0 : unsignaled + 1;
     return signaled;
 }
+void Transport::write_inline_word_batch(NodeId peer, std::span<const InlineWordWrite> words,
+                                        WorkId end) {
+    auto& x = *impl_;
+    auto& c = x.conn(peer);
+    x.require_peer(c);
+    if (words.empty() || words.size() > kMaxInlineWordBatch || !end)
+        throw std::invalid_argument("invalid inline WRITE chain");
+    std::array<ibv_sge, kMaxInlineWordBatch> sges{};
+    std::array<ibv_send_wr, kMaxInlineWordBatch> wrs{};
+    for (size_t i = 0; i < words.size(); ++i) {
+        const auto& word = words[i];
+        if (word.offset % alignof(uint64_t))
+            throw std::invalid_argument("unaligned inline WRITE");
+        x.verify_remote(peer, word.offset, sizeof(word.value));
+        auto& sge = sges[i];
+        sge.addr = reinterpret_cast<uintptr_t>(&word.value);
+        sge.length = sizeof(word.value);
+        auto& wr = wrs[i];
+        const bool tail = i + 1 == words.size();
+        wr.wr_id = encode(Tag::Write, peer, tail ? end : 0);
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        wr.send_flags = IBV_SEND_INLINE | (tail ? IBV_SEND_SIGNALED : 0);
+        wr.wr.rdma.remote_addr = c.remote.base + word.offset;
+        wr.wr.rdma.rkey = c.remote.rkey;
+        wr.next = tail ? nullptr : &wrs[i + 1];
+    }
+    ibv_send_wr* bad = nullptr;
+    // Partial posts are never replayed. A disconnected QP is abandoned.
+    x.check_post(c, ibv_post_send(c.qp, wrs.data(), &bad), "post inline WRITE chain");
+    c.unsignaled_posted = 0;
+}
 void Transport::write_inline_words(NodeId peer, std::span<const uint64_t> words,
                                    size_t offset, WorkId end, size_t lane) {
     auto& x = *impl_;

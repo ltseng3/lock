@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
         if (cfg.handoff_peer_read && cfg.backend != lock::Backend::Handoff)
             throw std::invalid_argument("peer READ is only supported by handoff");
         cfg.deadline = lock::handoff_deadline_options(opt);
+        cfg.marker_batch = opt.number("handoff-marker-batch", 1);
         if (cfg.deadline.enabled()) {
             if (cfg.backend != lock::Backend::Handoff || cfg.replicas.size() != 3 ||
                 cfg.mu_lanes != 1 || cfg.handoff_gc || cfg.handoff_peer_read)

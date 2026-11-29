@@ -30,6 +30,12 @@ struct Completion {
 struct PeerUnavailable : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+struct InlineWordWrite {
+    size_t offset;
+    uint64_t value;
+};
+inline constexpr size_t kMaxInlineWordBatch = 16;
+
 struct Config {
     NodeId self = 0;
     std::vector<Peer> peers;
@@ -74,6 +80,9 @@ public:
     bool write_inline(NodeId peer, uint64_t value, size_t remote_offset,
                       WorkId work_id, bool signal = true,
                       size_t lane = 0);
+    // Write scattered inline words on the base QP and signal only the tail.
+    void write_inline_word_batch(NodeId peer, std::span<const InlineWordWrite> words,
+                                 WorkId end);
     // A contiguous inline WRITE, always signaled. Up to 16 compact words.
     void write_inline_words(NodeId peer, std::span<const uint64_t> words,
                             size_t remote_offset, WorkId end, size_t lane);

@@ -31,6 +31,7 @@ struct ClientConfig {
     bool handoff_peer_read = false;
     bool handoff_gc = false;
     HandoffDeadline deadline;
+    size_t marker_batch = 1;
 };
 class ClientEngine {
 public:
@@ -97,16 +98,19 @@ private:
     std::unordered_map<RequestId, Message> early_handoff_;
     std::unordered_map<RequestId, Message> early_next_;
     // Inline markers own no payload buffer, but still consume SQ credits.
-    // Every marker is signaled; their CQEs arrive in FIFO order on one QP.
+    // Legacy markers signal each WRITE. Fixed Handoff tracks each replica's signaled tails.
     size_t marker_credit_ = 0;
     uint64_t markers_posted_ = 0, markers_completed_ = 0;
     std::deque<size_t> deferred_marker_slots_;
     struct ReplicaMarkers {
         std::deque<std::pair<uint64_t, RequestId>> pending;
-        uint64_t posted = 0, completed = 0;
+        std::deque<uint64_t> batch_ends;
+        uint64_t posted = 0, completed = 0, posts = 0, cqes = 0;
+        size_t queue_peak = 0;
         bool unavailable = false;
         void disable() {
             pending.clear();
+            batch_ends.clear();
             completed = posted;
             unavailable = true;
         }
@@ -123,6 +127,9 @@ private:
     bool handle_fixed_control(const rdma::Completion& event);
     void abandon_waiter(size_t slot);
     void send_to_leader(const Message& message, size_t lane = 0);
+    uint64_t marker_stalls_ = 0;
+    Clock::time_point last_old_completion_{};
+    uint64_t promotion_gap_ns_ = 0;
     size_t skipped_ = 0, abandoned_ = 0, fallback_ = 0, completed_after_promotion_ = 0;
     uint64_t handoffs_sent_ = 0;
     uint64_t handoffs_received_ = 0;

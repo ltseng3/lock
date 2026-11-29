@@ -41,6 +41,9 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         cfg_.lock_count > 1000)
         throw std::invalid_argument("invalid client window or lock count");
     cfg_.deadline.validate();
+    if (!cfg_.marker_batch || cfg_.marker_batch > rdma::kMaxInlineWordBatch ||
+        (cfg_.marker_batch != 1 && !cfg_.deadline.enabled()))
+        throw std::invalid_argument("marker batching requires fixed-deadline Handoff and a batch size in 1..16");
     if (cfg_.deadline.enabled()) {
         if (cfg_.backend != Backend::Handoff || cfg_.replicas.size() != 3 ||
             cfg_.mu_lanes != 1 || cfg_.handoff_gc || cfg_.handoff_peer_read)
@@ -182,7 +185,13 @@ void ClientEngine::complete(size_t slot) {
     if (!op.skipped && op.begun >= measurement_begin_ && now <= measurement_end_) {
         latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
         ++completed_;
-        if (replacement_ && op.log_slot >= recovery_prefix_) ++completed_after_promotion_;
+        if (replacement_ && op.log_slot >= recovery_prefix_) {
+            if (!completed_after_promotion_ && last_old_completion_ != Clock::time_point{})
+                promotion_gap_ns_ = nanos(now - last_old_completion_);
+            ++completed_after_promotion_;
+        } else if (cfg_.deadline.enabled() && !completed_after_promotion_) {
+            last_old_completion_ = now;
+        }
     }
     requests_.erase(op.request);
     op.phase = Phase::Idle;
@@ -225,8 +234,11 @@ void ClientEngine::publish_retirement(size_t slot) {
         }
         if (!op.leader_retired && !(replacement_ && op.log_slot < recovery_prefix_))
             retired_.emplace(request, record);
-        for (auto& markers : replica_markers_)
-            if (!markers.unavailable) markers.pending.emplace_back(op.log_slot, request);
+        for (auto& markers : replica_markers_) {
+            if (markers.unavailable) continue;
+            markers.pending.emplace_back(op.log_slot, request);
+            markers.queue_peak = std::max(markers.queue_peak, markers.pending.size());
+        }
         complete(slot);
         deliver_handoff(request, record);
         return;
@@ -643,7 +655,10 @@ void ClientEngine::run() {
         }
         if (now < measurement_end_ && (!cfg_.deadline.enabled() || !net_.peer_failed(leader()))) {
             for (size_t i = 0; i < ops_.size(); ++i) {
-                if (cfg_.deadline.enabled() && marker_backpressure()) break;
+                if (cfg_.deadline.enabled() && marker_backpressure()) {
+                    ++marker_stalls_;
+                    break;
+                }
                 if (cfg_.handoff_gc &&
                     retired_.size() + requests_.size() >= kGcRetainedLimit) break;
                 if (ops_[i].phase == Phase::Idle && !ops_[i].read_pending) submit(i);
@@ -692,6 +707,9 @@ void ClientEngine::print_result() {
               << ",\"expired_waiting\":" << abandoned_
               << ",\"leader_grants\":" << fallback_
               << ",\"completed_after_promotion\":" << completed_after_promotion_
+              << ",\"promotion_gap_ns\":" << promotion_gap_ns_
+              << ",\"marker_batch\":" << cfg_.marker_batch
+              << ",\"marker_backpressure_loops\":" << marker_stalls_
               << ",\"completed\":" << completed_
               << ",\"latency_samples\":" << latency_samples_.size()
               << ",\"latency_sample_capacity\":" << latency_samples_.capacity()
@@ -712,6 +730,13 @@ void ClientEngine::print_result() {
               << ",\"read_misses\":" << read_misses_
               << ",\"read_skipped\":" << read_skipped_
               << ",\"redundant_handoffs\":" << redundant_handoffs_
-              << "}" << std::endl;
+              << ",\"replica_markers\":[";
+    for (size_t i = 0; i < replica_markers_.size(); ++i) {
+        const auto& p = replica_markers_[i];
+        std::cout << (i ? "," : "") << "{\"node\":" << cfg_.replicas[i]
+                  << ",\"writes\":" << p.posted << ",\"posts\":" << p.posts
+                  << ",\"cqes\":" << p.cqes << ",\"queue_peak\":" << p.queue_peak << "}";
+    }
+    std::cout << "]}" << std::endl;
 }
 } // namespace lock

@@ -55,7 +55,12 @@ def arg(name: str, value) -> str:
 
 def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
     config = suite.get("fixed_handoff")
+    marker_batch = suite.get("handoff_marker_batch", 1)
+    if type(marker_batch) is not int or not 1 <= marker_batch <= 16:
+        raise ValueError("handoff_marker_batch must be an integer in 1..16")
     if config is None:
+        if marker_batch != 1:
+            raise ValueError("marker batching requires fixed Handoff")
         return
     if (not isinstance(config, dict) or suite["backends"] != ["handoff"] or
             len(topo.replicas) != 3 or suite.get("mu_lanes", 1) != 1 or
@@ -115,6 +120,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         for key in ("lease_us", "clock_error_us", "work_bound_us"):
             common.append(arg("handoff-" + key.replace("_", "-"), fixed[key]))
         common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
+        if node.role == "client":
+            common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
     common += [
         arg("replicas", topo.server_ids()),
         arg("clients", topo.client_ids()),
@@ -238,8 +245,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     name = ("smoke" if smoke else
             f"{case['backend']}-{case['distribution']}-k{case.get('workers', 1)}-w{case['outstanding']}"
             f"-l{case['locks']}-cs{case['critical_section_ops']}-gc{case['handoff_gc']}-r{case['repeat']}")
-    if "fixed_handoff" in suite:
-        name = f"{name}-{output_dir.name}"
+    name = f"{name}-{output_dir.name}"
     folder = f"{remote_dir}/runs/{name}"
     result_dir = output_dir / name
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -295,7 +301,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 if len(found) != 1:
                     raise ValueError(f"node {node_id} did not emit exactly one RESULT")
                 record = json.loads(found[0])
-                if (record.get("node") != node_id or
+                if (record.get("marker_batch", 1) != suite.get("handoff_marker_batch", 1) or
+                    record.get("node") != node_id or
                     record.get("backend") != case["backend"] or
                     record.get("workers") != case.get("workers", 1) or
                     record.get("outstanding_per_worker") != case["outstanding"] or
@@ -318,6 +325,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 if not completed:
                     raise ValueError("no useful work completed after promotion")
                 manifest["recovery"]["completed_after_promotion"] = completed
+                gaps = [r["promotion_gap_ns"] for r in results if r.get("promotion_gap_ns")]
+                if gaps:
+                    manifest["recovery"]["max_client_promotion_gap_ns"] = max(gaps)
             manifest["client_results"] = results
             if suite.get("profile_leader", False) and case["backend"] in ("mu", "handoff"):
                 prefix = ("LEADER_PROFILE " if case["backend"] == "mu"
@@ -325,6 +335,10 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 manifest["leader_profile"] = [
                     line for line in logs[topo.replicas[0]].splitlines()
                     if line.startswith(prefix)]
+                if "leader" in injection:
+                    replacement = injection["leader"]["replacement"]
+                    manifest["replacement_profile"] = [
+                        line for line in logs[replacement].splitlines() if line.startswith(prefix)]
             manifest["summary"] = summarize(case, results)
             manifest["total_completed"] = manifest["summary"]["completed"]
             manifest["aggregate_goodput_pairs_per_second"] = (
@@ -384,6 +398,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only-backend", choices=("cas", "mu", "handoff"))
     ap.add_argument("--max-trials", type=int)
+    ap.add_argument("--keep-going", action="store_true",
+                    help="Collect remaining trials if a trial fails")
     ap.add_argument("--locks", type=int, choices=range(1, 1001),
                     metavar="1..1000", help="Override number of locks")
     ap.add_argument("--critical-section-ops", type=int, choices=(0, 1),
@@ -516,15 +532,23 @@ def main() -> int:
           f"measurement={suite['duration_seconds']}s repetitions={suite['repetitions']}",
           flush=True)
     valid = []
+    failed = 0
     with (output_dir / "summary.csv").open("w", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=SUMMARY_FIELDS)
         writer.writeheader()
         output.flush()
         for case in all_cases:
             print("RUN", json.dumps(case), flush=True)
-            record = run_case(remote, topo, suite, case, remote_dir, output_dir, args.smoke)
-            if not remote.dry_run and not record["valid"]:
-                raise RuntimeError(f"invalid run: {record['name']}")
+            try:
+                record = run_case(remote, topo, suite, case, remote_dir, output_dir, args.smoke)
+                if not remote.dry_run and not record["valid"]:
+                    raise RuntimeError(f"invalid run: {record['name']}")
+            except Exception as exc:
+                if not args.keep_going:
+                    raise
+                failed += 1
+                print(f"TRIAL_FAILED {exc}", file=sys.stderr, flush=True)
+                continue
             valid.append(record)
             if "summary" in record:
                 writer.writerow(record["summary"])
@@ -542,7 +566,9 @@ def main() -> int:
     print("SUMMARY_CSV", output_dir / "summary.csv")
     print("OUTPUT", output_dir)
     print("VALID_TRIALS", len(valid))
-    return 0
+    if failed:
+        print("FAILED_TRIALS", failed)
+    return int(bool(failed))
 
 if __name__ == "__main__":
     try:

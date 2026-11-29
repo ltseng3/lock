@@ -124,3 +124,31 @@ for suite in sorted(Path("results").glob("*/suite.json"),
         print(name, *sorted(suite.parent.rglob("manifest.json")), sep="\n  ")
 PY
 ```
+
+### CloudLab bottleneck sweep
+
+Run this on the controller to build and smoke-test once, run the sweep, and
+package the run directories and console logs. Upload the archive printed by
+the final `UPLOAD` line. It also contains the available results from any
+suite that failed.
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --topology experiments/topologies/apt8.json
+```
+
+The sweep matches the prior report's 1,000-lock workload, 80 and 320 outstanding
+requests across five clients, uniform and Zipf 0.99 distributions, empty
+critical sections, and three repetitions. It uses shorter trials to limit
+append-only log growth. `report-legacy` uses the report's 512-entry replication
+window and batch of 16. `matched-legacy` uses the fixed-deadline path's window
+of 256 and batch of eight. The fixed suite compares release-marker batches of
+one and up to 16, with no delay to wait for a full batch. Separate tests vary
+the replication window or replication batch, test one hot lock with and
+without a protected WRITE, and compare 2 s and 5 s crash histories.
+
+Client results include per-replica marker WRs, posting calls, CQEs and peak
+pending markers. The recovery result includes the marker merge, quiescence
+wait and marker copy times. The client interruption is measured on each
+client's local monotonic clock from its last completion under the old leader
+to its first under the replacement. The manifest includes both leaders'
+profiles for crash trials.

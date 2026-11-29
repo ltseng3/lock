@@ -144,6 +144,7 @@ uint64_t recover_handoff(rdma::Transport& net, const std::vector<NodeId>& replic
         }
         begin += count;
     }
+    const auto marker_merge_ns = elapsed_ns(start) - prefix_ns;
     while (!unresolved.empty()) {
         link.check_watchdog();
         const uint64_t now = HandoffDeadline::now();
@@ -162,9 +163,14 @@ uint64_t recover_handoff(rdma::Transport& net, const std::vector<NodeId>& replic
         link.write(markers + begin, count * sizeof(uint64_t), marker_base + begin * sizeof(uint64_t));
         begin += count;
     }
+    const auto total_ns = elapsed_ns(start);
     std::cout << "HANDOFF_RECOVERY_RESULT {\"recovered\":" << recovered
               << ",\"expired\":" << expired << ",\"prefix_ns\":" << prefix_ns
-              << ",\"barrier_ns\":" << barrier_ns << ",\"total_ns\":" << elapsed_ns(start)
+              << ",\"barrier_ns\":" << barrier_ns
+              << ",\"marker_merge_ns\":" << marker_merge_ns
+              << ",\"quiesce_wait_ns\":" << barrier_ns - marker_merge_ns
+              << ",\"marker_copy_ns\":" << total_ns - prefix_ns - barrier_ns
+              << ",\"total_ns\":" << total_ns
               << "}" << std::endl;
     return recovered;
 }

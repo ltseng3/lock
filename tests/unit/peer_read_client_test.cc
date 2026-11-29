@@ -60,6 +60,14 @@ bool Transport::write_inline(NodeId peer, uint64_t value, size_t offset,
     posted.push_back({CompletionKind::Write, peer, id, nullptr, {}, offset, value});
     return signal;
 }
+void Transport::write_inline_word_batch(NodeId peer, std::span<const InlineWordWrite> words,
+                                        WorkId end) {
+    for (size_t i = 0; i < words.size(); ++i) {
+        const auto& word = words[i];
+        posted.push_back({CompletionKind::Write, peer, i + 1 == words.size() ? end : 0,
+                          nullptr, {}, word.offset, word.value});
+    }
+}
 void Transport::read_word(NodeId peer, uint64_t* result, size_t, WorkId id) {
     posted.push_back({CompletionKind::Read, peer, id, result, {}});
 }
@@ -431,11 +439,44 @@ struct ClientEngineTestAccess {
         require(e.completed_after_promotion_ == count && e.markers_drained());
     }
 
+    static void test_marker_batch_fifo() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        cfg.marker_batch = 4;
+        ClientEngine e(net, cfg);
+        for (auto& replica : e.replica_markers_)
+            for (size_t i = 0; i < 5; ++i)
+                replica.pending.emplace_back(i * 2, make_request_id(5, i + 1));
+        posted.clear();
+        e.post_replica_markers();
+        require(posted.size() == 15);
+        for (size_t i = 0; i < 3; ++i) {
+            const size_t first = i * 5;
+            require(posted[first].id == 0 && posted[first + 2].id == 0);
+            require(posted[first + 3].id == ClientEngine::kMarkerTokenBase + 4);
+            require(posted[first + 4].id == ClientEngine::kMarkerTokenBase + 5);
+            require(posted[first + 4].offset == handoff_marker_offset(net.memory_bytes(), 8, true));
+            bool rejected = false;
+            try { e.handle(done(posted[first + 4])); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected);
+            e.handle(done(posted[first + 3]));
+            require(e.replica_markers_[i].completed == 4);
+            e.handle(done(posted[first + 4]));
+            require(e.replica_markers_[i].cqes == 2 && e.replica_markers_[i].posts == 2);
+        }
+        require(e.markers_drained());
+    }
+
     static void run() {
         test_empty_sections();
         test_retirement_gc();
         test_fixed_deadline_handoff();
         test_promotion_drops_old_marker_destination();
+        test_marker_batch_fifo();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

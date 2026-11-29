@@ -20,17 +20,35 @@ void ClientEngine::post_replica_markers() {
     for (size_t i = 0; i < replica_markers_.size(); ++i) {
         auto& p = replica_markers_[i];
         const NodeId peer = cfg_.replicas[i];
+        if (p.pending.empty()) continue;
+        const auto bytes = net_.remote_memory_bytes(peer);
         while (!p.pending.empty() && p.posted - p.completed < marker_credit_) {
-            const auto [slot, request] = p.pending.front();
-            const auto offset = handoff_marker_offset(net_.remote_memory_bytes(peer), slot, true);
+            const auto room = marker_credit_ - (p.posted - p.completed);
+            const auto count = std::min({cfg_.marker_batch, p.pending.size(), static_cast<size_t>(room)});
+            const auto end = p.posted + count;
+            if (end >= kMarkerTokenBase)
+                throw std::runtime_error("replica marker work ID exhausted");
             try {
-                net_.write_inline(peer, request, offset, kMarkerTokenBase + p.posted + 1);
+                if (count == 1) {
+                    const auto [slot, request] = p.pending.front();
+                    net_.write_inline(peer, request, handoff_marker_offset(bytes, slot, true),
+                                      kMarkerTokenBase + end);
+                } else {
+                    std::array<rdma::InlineWordWrite, rdma::kMaxInlineWordBatch> writes;
+                    for (size_t j = 0; j < count; ++j) {
+                        const auto [slot, request] = p.pending[j];
+                        writes[j] = {handoff_marker_offset(bytes, slot, true), request};
+                    }
+                    net_.write_inline_word_batch(peer, {writes.data(), count}, kMarkerTokenBase + end);
+                }
             } catch (const rdma::PeerUnavailable&) {
                 p.disable();
                 break;
             }
-            ++p.posted;
-            p.pending.pop_front();
+            if (cfg_.marker_batch > 1) p.batch_ends.push_back(end);
+            p.posted = end;
+            ++p.posts;
+            for (size_t j = 0; j < count; ++j) p.pending.pop_front();
         }
     }
 }
@@ -79,9 +97,15 @@ bool ClientEngine::handle_fixed_control(const rdma::Completion& event) {
         node != cfg_.replicas.end()) {
         auto& p = replica_markers_.at(static_cast<size_t>(node - cfg_.replicas.begin()));
         if (p.unavailable) return true;
-        if (p.completed == p.posted || event.work_id != kMarkerTokenBase + p.completed + 1)
+        const auto end = event.work_id - kMarkerTokenBase;
+        const bool batched = cfg_.marker_batch > 1;
+        if (p.completed == p.posted ||
+            (batched && (p.batch_ends.empty() || p.batch_ends.front() != end)) ||
+            (!batched && end != p.completed + 1))
             throw std::runtime_error("out-of-order replica marker completion");
-        ++p.completed;
+        if (batched) p.batch_ends.pop_front();
+        p.completed = end;
+        ++p.cqes;
         return true;
     }
     if (event.kind != rdma::CompletionKind::Receive) return false;

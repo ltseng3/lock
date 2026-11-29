@@ -6,6 +6,10 @@
 
 namespace lock {
 namespace {
+// Each deadline batch uses at most three WRs. Reserve space on the
+// follower SQ for the leader's independent expiration marker WRs.
+constexpr size_t kDeadlineBatchCredits = 256;
+
 size_t log_capacity(size_t memory, size_t limit) {
     constexpr size_t reserve = 16ULL * 1024 * 1024;
     if (memory <= rdma::kLogOffset + reserve)
@@ -34,7 +38,8 @@ MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
     : net_(net), followers_(follower_ids(net.self(), std::move(replicas))),
       ring_(window), layout_(log_capacity(net.memory_bytes(), capacity_limit),
                             lane, lane_count),
-      progress_(followers_.size(), recovered), lane_(lane), applied_(recovered),
+      progress_(followers_.size(), recovered, deadlines ? kDeadlineBatchCredits :
+                ReplicationProgress::max_outstanding_batches), lane_(lane), applied_(recovered),
       deadlines_(deadlines), failed_(followers_.size(), false) {
     if (deadlines && (lane_count != 1 || window > 256 || followers_.size() != 2))
         throw std::invalid_argument("deadline replication requires three replicas and one lane");
@@ -52,7 +57,7 @@ MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
 
 size_t MuCompactLog::available() const {
     if (!progress_.can_post()) return 0;
-    return std::min(deadlines_ ? max_batch / 2 : max_batch, ring_.size() - inflight());
+    return std::min(max_batch, ring_.size() - inflight());
 }
 
 void MuCompactLog::append_batch(std::span<const Message> mutations) {
@@ -64,7 +69,7 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
     (void)layout_.global_slot(end - 1); // Validate the whole range before posting.
     const size_t stride = deadlines_ ? 2 : 1;
     const size_t offset = rdma::kLogOffset + first * stride * sizeof(uint64_t);
-    std::array<uint64_t, max_batch> words;
+    std::array<uint64_t, 2 * max_batch> words;
     for (size_t i = 0; i < mutations.size(); ++i) {
         const auto& command = mutations[i];
         words[i * stride] = pack_mu_command(command);

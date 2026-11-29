@@ -16,15 +16,18 @@ namespace lock {
 class ReplicationProgress {
 public:
     static constexpr size_t max_outstanding_batches = 512;
-    explicit ReplicationProgress(size_t followers, uint64_t begin = 0)
-        : followers_(followers), posted_(begin), committed_(begin) {
+    explicit ReplicationProgress(size_t followers, uint64_t begin = 0,
+                                 size_t batch_limit = max_outstanding_batches)
+        : followers_(followers), batch_limit_(batch_limit), posted_(begin), committed_(begin) {
+        if (!batch_limit || batch_limit > max_outstanding_batches)
+            throw std::invalid_argument("invalid replication batch credit");
         if (followers != 2 && followers != 4)
             throw std::invalid_argument("replication requires 2 or 4 followers");
         for (auto& f : followers_) f.resume(begin);
     }
     bool can_post() const {
         for (size_t i = 0; i < followers_.size(); ++i)
-            if (!failed_[i] && followers_[i].full()) return false;
+            if (!failed_[i] && followers_[i].pending() >= batch_limit_) return false;
         return true;
     }
     // Call after a batch is successfully posted to every follower.
@@ -59,6 +62,7 @@ public:
 private:
     std::array<bool, 4> failed_{};
     std::vector<rdma::CompletionPrefix<max_outstanding_batches>> followers_;
+    size_t batch_limit_;
     uint64_t posted_ = 0, committed_ = 0;
 };
 } // namespace lock

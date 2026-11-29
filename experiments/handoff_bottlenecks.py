@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the report workloads and fixed-deadline Handoff ablations on CloudLab."""
+"""Run Handoff ablations or compare optimized locks on CloudLab."""
 from __future__ import annotations
 
 import argparse
@@ -42,6 +42,34 @@ def suites(repetitions: int):
             fixed_handoff=dict(fixed["fixed_handoff"], leader_crash_ms=1000 * crash))
 
 
+
+def peak_suites(repetitions: int):
+    fixed = json.loads((ROOT / "experiments/suites/fixed-handoff-push.json").read_text())
+    fixed.update(locks=1000, distributions=["uniform", "zipf_0.99"], workers=[4],
+                 outstanding=[4, 16, 32], prepared_window=64,
+                 critical_section_ops=0, duration_seconds=2, repetitions=repetitions,
+                 replication_batch=16, leader_comm_batch=64)
+    legacy = {key: value for key, value in fixed.items() if key != "fixed_handoff"}
+    legacy.update(mu_inflight_window=512, handoff_inflight_window=512)
+    for lanes in (1, 2, 4):
+        common = dict(legacy, mu_lanes=lanes)
+        yield f"mu-lanes-{lanes}", dict(common, backends=["mu"])
+        yield f"handoff-push-lanes-{lanes}", common
+        yield f"handoff-all-lanes-{lanes}", dict(common, handoff_peer_read=True, handoff_gc=True)
+
+    # Check whether either optional legacy optimization works better alone.
+    at_load = dict(legacy, mu_lanes=4, outstanding=[16])
+    yield "handoff-read-lanes-4", dict(at_load, handoff_peer_read=True)
+    yield "handoff-gc-lanes-4", dict(at_load, handoff_gc=True)
+
+    fixed.update(handoff_inflight_window=256, handoff_marker_batch=16)
+    for batch in (8, 16):
+        yield f"fixed-publication-{batch}", dict(fixed, replication_batch=batch)
+    yield "fixed-publication-16-crash", dict(
+        fixed, outstanding=[16], duration_seconds=4,
+        fixed_handoff=dict(fixed["fixed_handoff"], leader_crash_ms=2000))
+
+
 def run_one(argv: list[str], log: Path, runs: set[Path]) -> bool:
     with log.open("w", encoding="utf-8") as output, subprocess.Popen(
         argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -62,6 +90,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, default=ROOT / "experiments/topologies/apt8.json")
     parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--campaign", choices=("bottlenecks", "peak"), default="bottlenecks",
+                        help="Choose the original bottleneck sweep or the optimized lock comparison")
     parser.add_argument("--ssh-user")
     parser.add_argument("--identity")
     parser.add_argument("--skip-setup", action="store_true",
@@ -79,7 +109,7 @@ def main() -> int:
         command.append("--dry-run")
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = ROOT / "results" / f"handoff-bottlenecks-{stamp}-{uuid.uuid4().hex[:8]}"
+    output = ROOT / "results" / f"handoff-{args.campaign}-{stamp}-{uuid.uuid4().hex[:8]}"
     output.mkdir(parents=True)
     bundle = output.with_suffix(".tar.gz")
     runs = set()
@@ -88,7 +118,8 @@ def main() -> int:
         if not args.skip_setup and not run_one([*command, "--smoke"], output / "smoke.log", runs):
             failed.append("smoke")
             return 1
-        for name, suite in suites(args.repetitions):
+        selected = peak_suites if args.campaign == "peak" else suites
+        for name, suite in selected(args.repetitions):
             suite_file = output / f"{name}.json"
             suite_file.write_text(json.dumps(dict(suite, name=name), indent=2) + "\n")
             print(f"CAMPAIGN {name}", flush=True)

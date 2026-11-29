@@ -145,22 +145,43 @@ void test_log(rdma::Transport& net) {
     rejected([&] { log.on_write_complete(5, 7); });
 }
 void test_fixed_deadline_log(rdma::Transport& net) {
-    writes.clear();
-    MuCompactLog log(net, {1, 2, 3}, 128, 128, 0, 1, true, 4, 2);
-    auto item = acquire(8);
-    item.deadline_ns = 5'000'000;
-    log.append_batch({&item, 1});
-    require(!log.next_committed());
-    require(writes.size() == 2 && writes.front().peer == 3);
-    require(writes.front().words == std::vector<uint64_t>({pack_mu_command(item), item.deadline_ns}));
-    require(writes.front().offset == handoff_deadline_record_offset(net.memory_bytes(), 4));
-    require(writes.back().words == std::vector<uint64_t>({5}));
-    require(writes.back().offset == handoff_frontier_offset(net.memory_bytes()));
-    log.on_write_complete(3, 5);
-    const auto committed = log.next_committed();
-    require(committed && committed->global_slot == 4 && committed->command.deadline_ns == item.deadline_ns);
-    require(!log.next_committed());
-    rejected([&] { log.on_peer_failed(3); });
+    for (size_t count : {1, 8, 9, 16}) {
+        writes.clear();
+        MuCompactLog log(net, {1, 2, 3}, 128, 128, 0, 1, true, 4, 2);
+        std::vector<Message> batch;
+        std::vector<uint64_t> expected_words;
+        for (size_t i = 0; i < count; ++i) {
+            auto item = acquire(8 + i);
+            item.deadline_ns = 5'000'000 + i;
+            batch.push_back(item);
+            expected_words.push_back(pack_mu_command(item));
+            expected_words.push_back(item.deadline_ns);
+        }
+        log.append_batch(batch);
+        require(!log.next_committed());
+        require(writes.size() == 2 && writes.front().peer == 3);
+        require(writes.front().words == expected_words);
+        require(writes.front().offset == handoff_deadline_record_offset(net.memory_bytes(), 4));
+        require(writes.back().words == std::vector<uint64_t>({4 + count}));
+        require(writes.back().offset == handoff_frontier_offset(net.memory_bytes()));
+        log.on_write_complete(3, 4 + count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto committed = log.next_committed();
+            require(committed && committed->global_slot == 4 + i &&
+                    committed->command.request == batch[i].request &&
+                    committed->command.deadline_ns == batch[i].deadline_ns);
+        }
+        require(!log.next_committed());
+        rejected([&] { log.on_peer_failed(3); });
+    }
+    ReplicationProgress deadline(2, 0, 256);
+    for (uint64_t end = 1; end <= 256; ++end) {
+        deadline.posted(end);
+        deadline.completed(0, end);
+    }
+    require(!deadline.can_post());
+    deadline.completed(1, 1);
+    require(deadline.can_post());
 }
 
 void test_expired_middle_request() {

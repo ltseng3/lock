@@ -18,6 +18,7 @@ public:
         posted_ = completed_ = end;
     }
     bool full() const { return pending_ == Capacity; }
+    size_t pending() const { return pending_; }
     uint64_t posted() const { return posted_; }
     uint64_t completed() const { return completed_; }
     void post(uint64_t end) {

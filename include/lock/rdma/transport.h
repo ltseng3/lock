@@ -35,6 +35,7 @@ struct InlineWordWrite {
     uint64_t value;
 };
 inline constexpr size_t kMaxInlineWordBatch = 16;
+inline constexpr size_t kInlineWriteBytes = 128;
 
 struct Config {
     NodeId self = 0;

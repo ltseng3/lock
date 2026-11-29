@@ -264,10 +264,10 @@ struct Transport::Impl {
             attr.cap.max_send_wr = kMaxSend;
             attr.cap.max_recv_wr = cfg.receive_depth;
             attr.cap.max_send_sge = 1; attr.cap.max_recv_sge = 1;
-            attr.cap.max_inline_data = 128;
+            attr.cap.max_inline_data = kInlineWriteBytes;
             conn.qp = ibv_create_qp(pd, &attr);
             check(conn.qp != nullptr, "ibv_create_qp");
-            if (attr.cap.max_inline_data < 128 || attr.cap.max_send_wr < kMaxSend)
+            if (attr.cap.max_inline_data < kInlineWriteBytes || attr.cap.max_send_wr < kMaxSend)
                 throw std::runtime_error("QP lacks requested inline or send capacity");
             conn.psn = static_cast<uint32_t>((0x2345 + cfg.self * 7919 + peer.id * 131) & 0xffffff);
             ibv_qp_attr init{};
@@ -293,7 +293,7 @@ struct Transport::Impl {
                     ExtraQp extra;
                     extra.qp = ibv_create_qp(pd, &extra_attr);
                     check(extra.qp != nullptr, "ibv_create_qp extra lane");
-                    if (extra_attr.cap.max_inline_data < 128 ||
+                    if (extra_attr.cap.max_inline_data < kInlineWriteBytes ||
                         extra_attr.cap.max_send_wr < kMaxSend)
                         throw std::runtime_error("extra QP lacks inline or send capacity");
                     extra.psn = static_cast<uint32_t>((0x2345 + cfg.self * 7919 +
@@ -693,31 +693,45 @@ void Transport::fence_peer(NodeId peer) {
     }
 }
 void Transport::write_published_words(NodeId peer, std::span<const uint64_t> words,
-                                     size_t offset, size_t frontier_offset, WorkId end) {
+                                      size_t offset, size_t frontier_offset, WorkId end) {
     auto& x = *impl_;
     auto& c = x.conn(peer);
     x.require_peer(c);
-    if (words.empty() || words.size() > 16 || !end || offset % 8 || frontier_offset % 8)
+    constexpr size_t words_per_write = kInlineWriteBytes / sizeof(uint64_t);
+    if (words.empty() || words.size() % 2 || words.size() > 2 * words_per_write ||
+        !end || offset % 8 || frontier_offset % 8)
         throw std::invalid_argument("invalid deadline replication batch");
     x.verify_remote(peer, offset, words.size_bytes());
     x.verify_remote(peer, frontier_offset, sizeof(end));
-    ibv_sge sges[2]{};
-    sges[0].addr = reinterpret_cast<uintptr_t>(words.data());
-    sges[0].length = static_cast<uint32_t>(words.size_bytes());
-    sges[1].addr = reinterpret_cast<uintptr_t>(&end);
-    sges[1].length = sizeof(end);
-    ibv_send_wr wrs[2]{}, *bad = nullptr;
-    for (size_t i = 0; i < 2; ++i) {
-        wrs[i].wr_id = encode(Tag::Write, peer, i ? end : 0);
-        wrs[i].sg_list = &sges[i];
-        wrs[i].num_sge = 1;
-        wrs[i].opcode = IBV_WR_RDMA_WRITE;
-        wrs[i].send_flags = IBV_SEND_INLINE | (i ? IBV_SEND_SIGNALED : 0);
-        wrs[i].wr.rdma.remote_addr = c.remote.base + (i ? frontier_offset : offset);
-        wrs[i].wr.rdma.rkey = c.remote.rkey;
+
+    const size_t payload_writes = words.size() > words_per_write ? 2 : 1;
+    ibv_sge sges[3]{};
+    ibv_send_wr wrs[3]{}, *bad = nullptr;
+    for (size_t i = 0; i <= payload_writes; ++i) {
+        const bool frontier = i == payload_writes;
+        auto& sge = sges[i];
+        auto& wr = wrs[i];
+        auto remote = frontier_offset;
+        if (frontier) {
+            sge.addr = reinterpret_cast<uintptr_t>(&end);
+            sge.length = sizeof(end);
+        } else {
+            const size_t first = i * words_per_write;
+            const size_t count = std::min(words_per_write, words.size() - first);
+            sge.addr = reinterpret_cast<uintptr_t>(words.data() + first);
+            sge.length = count * sizeof(uint64_t);
+            remote = offset + first * sizeof(uint64_t);
+        }
+        wr.wr_id = encode(Tag::Write, peer, frontier ? end : 0);
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        wr.send_flags = IBV_SEND_INLINE | (frontier ? IBV_SEND_SIGNALED : 0);
+        wr.wr.rdma.remote_addr = c.remote.base + remote;
+        wr.wr.rdma.rkey = c.remote.rkey;
+        wr.next = frontier ? nullptr : &wrs[i + 1];
     }
-    // Paired record words reach the replica before the atomic frontier.
-    wrs[0].next = &wrs[1];
+    // An ordered frontier publishes both payload chunks with one CQE.
     x.check_post(c, ibv_post_send(c.qp, wrs, &bad), "post deadline records and frontier");
     c.unsignaled_posted = 0;
 }

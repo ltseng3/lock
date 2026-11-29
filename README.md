@@ -152,3 +152,32 @@ wait and marker copy times. The client interruption is measured on each
 client's local monotonic clock from its last completion under the old leader
 to its first under the replacement. The manifest includes both leaders'
 profiles for crash trials.
+
+
+### Optimized Mu and Handoff sweep
+
+Run this on the CloudLab controller to find the best measured settings for
+each backend and compare them at matching lane counts.
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign peak \
+    --topology experiments/topologies/apt8.json
+```
+
+The default is 216 trials plus smoke. Use `--repetitions 1` for a shorter
+screening run. Upload the archive on the final `UPLOAD` line.
+
+The steady-state sweep holds topology and work constant at 1,000 locks,
+uniform or Zipf 0.99 access, and 80, 320, or 640 total outstanding requests
+with empty critical sections. It compares optimized Mu, direct push Handoff,
+and Handoff with both peer READ and retirement GC at one, two, and four lanes.
+The four-lane tests at 320 outstanding also toggle peer READ and retirement
+GC individually. Fixed-deadline Handoff stays on one lane and uses release
+marker batches of up to 16. It compares eight and sixteen acquisitions per
+log publication, then tests leader failover with batches of up to sixteen.
+The one-lane results measure backend differences at equal lane counts.
+The multi-lane results measure scaling across keys with more leader workers.
+
+A full 16-acquisition publication uses two 128-byte inline payload WRITEs
+followed by one signaled frontier WRITE on each follower's RC QP. Takeover
+continues to recover records only through the published frontier.

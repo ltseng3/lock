@@ -13,6 +13,10 @@ template <size_t Capacity>
 class CompletionPrefix {
     static_assert(Capacity > 0);
 public:
+    void resume(uint64_t end) {
+        if (posted_ || pending_) throw std::logic_error("QP prefix already started");
+        posted_ = completed_ = end;
+    }
     bool full() const { return pending_ == Capacity; }
     uint64_t posted() const { return posted_; }
     uint64_t completed() const { return completed_; }

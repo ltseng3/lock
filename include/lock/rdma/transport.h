@@ -1,5 +1,6 @@
 #pragma once
 #include "lock/types.h"
+#include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -18,13 +19,16 @@ struct Peer {
     NodeId id;
     std::string ip;
 };
-enum class CompletionKind { Receive, Send, Write, CompareSwap, Read };
+enum class CompletionKind { Receive, Send, Write, CompareSwap, Read, PeerFailed };
 struct Completion {
     CompletionKind kind;
     NodeId peer;
     WorkId work_id = 0;
     size_t lane = 0; // receive QP lane; zero for the standard channel
     Message message{};
+};
+struct PeerUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 struct Config {
     NodeId self = 0;
@@ -44,6 +48,7 @@ struct Config {
     // On the leader each lane has its own CQ; clients can poll a shared CQ.
     // Client-to-client HANDOFF and replica data WRITEs retain lane zero.
     std::vector<NodeId> client_lane_peers;
+    bool recover_disconnects = false; // fixed-deadline prototype, one QP per peer
     size_t communication_batch = 64; // leader receive repost batch, 1..64
 };
 
@@ -77,6 +82,13 @@ public:
     void send_batch(NodeId peer, std::span<const Message> messages,
                     WorkId end, size_t lane);
     // A signaled, eight-byte peer READ into registered, aligned storage.
+    bool peer_failed(NodeId peer) const;
+    // Called at takeover after the controller has reaped the old leader.
+    void fence_peer(NodeId peer);
+    void read_range(NodeId peer, void* result, size_t bytes,
+                    size_t remote_offset, WorkId work_id);
+    void write_published_words(NodeId peer, std::span<const uint64_t> words,
+                               size_t offset, size_t frontier_offset, WorkId end);
     void read_word(NodeId peer, uint64_t* result, size_t remote_offset,
                    WorkId work_id);
     void compare_swap(NodeId peer, uint64_t* result, size_t remote_offset,

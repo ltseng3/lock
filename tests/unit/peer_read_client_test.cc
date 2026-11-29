@@ -44,6 +44,7 @@ void* Transport::allocate(size_t length, size_t alignment) {
     impl_->next += length;
     return ptr;
 }
+bool Transport::peer_failed(NodeId) const { return false; }
 size_t Transport::memory_bytes() const { return impl_->cfg.memory_bytes; }
 size_t Transport::remote_memory_bytes(NodeId) const { return memory_bytes(); }
 void Transport::send(NodeId peer, const Message& m, WorkId id, bool, size_t) {
@@ -316,9 +317,69 @@ struct ClientEngineTestAccess {
         auto after = state.committed({2, mc});
         require(after.size() == 1 && after[0].message.other == 0);
     }
+    static void test_fixed_deadline_handoff() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.lock_count = 1;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        ClientEngine e(net, cfg);
+        posted.clear();
+        e.submit(0);
+        const auto id = e.ops_[0].request;
+        const auto a = make_request_id(4, 1), c = make_request_id(6, 1);
+        require(posted.back().message.deadline_ns == e.ops_[0].deadline_ns);
+        auto order = message(Kind::Order, 1, 0, id);
+        order.other = a; order.position = 1; order.value = 4;
+        auto handoff = message(Kind::Handoff, 4, 0, id);
+        handoff.other = a; handoff.position = 1;
+        auto grant = message(Kind::Grant, 1, 0, id);
+        grant.position = 1;
+        auto next = message(Kind::Next, 1, 0, id);
+        next.other = c; next.position = 1; next.value = 2;
+        e.handle(receive(handoff)); // Arrives before ORDER.
+        e.handle(receive(next));
+        require(writes() == 0);
+        e.handle(receive(order));
+        e.handle(receive(grant));
+        require(writes() == 1 && last(rdma::CompletionKind::Write).peer == 3);
+        auto& stalled = e.replica_markers_[0];
+        stalled.posted = e.marker_credit_;
+        e.handle(done(last(rdma::CompletionKind::Write)));
+        require(message_kind(posted.back().message) == Kind::Handoff && posted.back().peer == 6);
+        std::vector<rdma::Completion> copies;
+        e.post_replica_markers();
+        for (const auto& p : posted)
+            if (p.inline_value == id) copies.push_back(done(p));
+        require(copies.size() == 2 && copies[0].peer == 2 && copies[1].peer == 3);
+        e.handle({rdma::CompletionKind::PeerFailed, 1});
+        e.handle(copies[0]);
+        e.handle(copies[1]);
+        e.handle(done(last(rdma::CompletionKind::Send)));
+        require(e.markers_drained());
+
+        auto ready = message(Kind::RecoveryReady, 2);
+        ready.position = 5;
+        e.handle(receive(ready));
+        require(e.leader() == 2 && e.retired_.empty());
+        e.submit(0);
+        require(posted.back().peer == 2 && posted.back().message.request != id);
+
+        const auto retry = e.ops_[0].request;
+        e.ops_[0].deadline_ns = 1;
+        auto expired = message(Kind::Order, 2, 0, retry);
+        expired.value = 5;
+        const auto old_writes = writes();
+        e.handle(receive(expired));
+        e.finish_empty_sections();
+        require(writes() == old_writes && e.skipped_ == 1 && e.ops_[0].retry_lock);
+    }
+
     static void run() {
         test_empty_sections();
         test_retirement_gc();
+        test_fixed_deadline_handoff();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

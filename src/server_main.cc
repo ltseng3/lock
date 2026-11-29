@@ -6,6 +6,7 @@
 #include "lock/locks/mu_state.h"
 #include "lock/locks/mu_leader_runtime.h"
 #include "lock/locks/handoff_leader_runtime.h"
+#include "lock/locks/handoff_recovery.h"
 #include <thread>
 #include "lock/locks/replicated_log.h"
 #include "lock/rdma/transport.h"
@@ -66,21 +67,34 @@ int main(int argc, char** argv) {
         if (!replication_batch || replication_batch > 16 ||
             !cfg.communication_batch || cfg.communication_batch > 64)
             throw std::invalid_argument("invalid leader batch size");
+        const auto deadline = lock::handoff_deadline_options(opt);
+        const bool fixed = deadline.enabled();
         const bool leader = cfg.self == replicas.front();
+        if (fixed) {
+            if (backend != lock::Backend::Handoff || replicas.size() != 3 ||
+                mu_lanes != 1 || gc || handoff_inflight_window > 256)
+                throw std::invalid_argument("fixed-deadline Handoff requires three replicas, one lane, no GC and an inflight window <= 256");
+            cfg.recover_disconnects = true;
+            if (!leader) lock::install_handoff_promotion_trigger();
+        }
         if (backend == lock::Backend::Mu ||
             backend == lock::Backend::Handoff) {
             // Every replica must bootstrap identical per-lane QPs, including
             // passive followers, for the leader's one-sided inline WRITEs.
             cfg.replication_peers = replicas;
             cfg.replication_lanes = mu_lanes;
-            if (leader)
+            if (leader || (fixed && cfg.self == replicas[1]))
                 cfg.client_lane_peers = clients;
         }
         lock::rdma::Transport net(cfg);
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;
         if (backend == lock::Backend::Mu || backend == lock::Backend::Handoff) {
-            if (leader) {
+            uint64_t recovered = 0;
+            if (fixed && !leader)
+                recovered = lock::recover_handoff(net, replicas, deadline, lock_count,
+                                                  opt.number("watchdog-seconds", 90));
+            if (leader || fixed) {
                 if (backend == lock::Backend::Mu)
                     lock::run_mu_leader(net, cfg.self, replicas, clients,
                                         lock_count, mu_inflight_window,
@@ -91,7 +105,7 @@ int main(int argc, char** argv) {
                                              lock_count, opt.number("prepared-window", 8),
                                              handoff_inflight_window,
                                              profile_requested, mu_lanes, replication_batch,
-                                             cfg.communication_batch, gc != 0);
+                                             cfg.communication_batch, gc != 0, deadline, fixed && !leader, recovered);
             } else {
                 // Follower NICs accept one-sided header WRITEs autonomously.
                 // No application-side polling in the measured path.

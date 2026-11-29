@@ -1,0 +1,32 @@
+{
+  "name": "fixed-handoff-push",
+  "backends": [
+    "handoff"
+  ],
+  "locks": 1,
+  "distributions": [
+    "uniform"
+  ],
+  "workers": [
+    2
+  ],
+  "outstanding": [
+    4
+  ],
+  "replicas": 3,
+  "mu_lanes": 1,
+  "prepared_window": 32,
+  "handoff_inflight_window": 128,
+  "replication_batch": 8,
+  "critical_section_ops": 1,
+  "warmup_seconds": 1,
+  "duration_seconds": 5,
+  "watchdog_seconds": 30,
+  "repetitions": 1,
+  "seed": 2026,
+  "fixed_handoff": {
+    "lease_us": 50000,
+    "clock_error_us": 1000,
+    "work_bound_us": 5000
+  }
+}

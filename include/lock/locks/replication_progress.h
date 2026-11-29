@@ -16,13 +16,15 @@ namespace lock {
 class ReplicationProgress {
 public:
     static constexpr size_t max_outstanding_batches = 512;
-    explicit ReplicationProgress(size_t followers) : followers_(followers) {
+    explicit ReplicationProgress(size_t followers, uint64_t begin = 0)
+        : followers_(followers), posted_(begin), committed_(begin) {
         if (followers != 2 && followers != 4)
             throw std::invalid_argument("replication requires 2 or 4 followers");
+        for (auto& f : followers_) f.resume(begin);
     }
     bool can_post() const {
-        for (const auto& f : followers_)
-            if (f.full()) return false;
+        for (size_t i = 0; i < followers_.size(); ++i)
+            if (!failed_[i] && followers_[i].full()) return false;
         return true;
     }
     // Call after a batch is successfully posted to every follower.
@@ -30,10 +32,12 @@ public:
     void posted(uint64_t end) {
         if (end <= posted_ || !can_post())
             throw std::runtime_error("invalid replication batch end or credit");
-        for (auto& f : followers_) f.post(end);
+        for (size_t i = 0; i < followers_.size(); ++i)
+            if (!failed_[i]) followers_[i].post(end);
         posted_ = end;
     }
     void completed(size_t follower, uint64_t end) {
+        if (failed_.at(follower)) return;
         followers_.at(follower).complete(end);
         std::array<uint64_t, 4> prefixes{};
         for (size_t i = 0; i < followers_.size(); ++i)
@@ -42,11 +46,18 @@ public:
         // prefix is the largest contiguous prefix present on a majority.
         std::sort(prefixes.begin(), prefixes.end(),
                   std::greater<uint64_t>{});
-        committed_ = prefixes[followers_.size() / 2 - 1];
+        committed_ = std::max(committed_, prefixes[followers_.size() / 2 - 1]);
+    }
+    void fail(size_t follower) {
+        failed_.at(follower) = true;
+        if (static_cast<size_t>(std::count(failed_.begin(), failed_.end(), true)) >
+            followers_.size() / 2)
+            throw std::runtime_error("replication lost its quorum");
     }
     uint64_t committed() const { return committed_; }
     uint64_t posted() const { return posted_; }
 private:
+    std::array<bool, 4> failed_{};
     std::vector<rdma::CompletionPrefix<max_outstanding_batches>> followers_;
     uint64_t posted_ = 0, committed_ = 0;
 };

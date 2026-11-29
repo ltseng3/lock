@@ -1,4 +1,5 @@
 #include "lock/locks/mu_compact_log.h"
+#include "lock/locks/handoff_layout.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -28,11 +29,18 @@ std::vector<NodeId> follower_ids(NodeId self, std::vector<NodeId> replicas) {
 
 MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
                            size_t window, size_t capacity_limit,
-                           size_t lane, size_t lane_count)
+                           size_t lane, size_t lane_count, bool deadlines,
+                           uint64_t recovered, NodeId old_leader)
     : net_(net), followers_(follower_ids(net.self(), std::move(replicas))),
       ring_(window), layout_(log_capacity(net.memory_bytes(), capacity_limit),
                             lane, lane_count),
-      progress_(followers_.size()), lane_(lane) {
+      progress_(followers_.size(), recovered), lane_(lane), applied_(recovered),
+      deadlines_(deadlines), failed_(followers_.size(), false) {
+    if (deadlines && (lane_count != 1 || window > 256 || followers_.size() != 2))
+        throw std::invalid_argument("deadline replication requires three replicas and one lane");
+    if (recovered > layout_.capacity())
+        throw std::out_of_range("recovered prefix exceeds log capacity");
+    if (old_leader) on_peer_failed(old_leader);
     if (!window || window > 4096)
         throw std::invalid_argument("invalid Mu log pipeline window");
     // All participants must use identical physical offsets. Do not allow
@@ -44,7 +52,7 @@ MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
 
 size_t MuCompactLog::available() const {
     if (!progress_.can_post()) return 0;
-    return std::min(max_batch, ring_.size() - inflight());
+    return std::min(deadlines_ ? max_batch / 2 : max_batch, ring_.size() - inflight());
 }
 
 void MuCompactLog::append_batch(std::span<const Message> mutations) {
@@ -54,21 +62,45 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
     const uint64_t end = begin + mutations.size();
     const uint64_t first = layout_.global_slot(begin);
     (void)layout_.global_slot(end - 1); // Validate the whole range before posting.
+    const size_t stride = deadlines_ ? 2 : 1;
+    const size_t offset = rdma::kLogOffset + first * stride * sizeof(uint64_t);
     std::array<uint64_t, max_batch> words;
-    for (size_t i = 0; i < mutations.size(); ++i)
-        words[i] = pack_mu_command(mutations[i]);
-    const size_t offset = rdma::kLogOffset + first * sizeof(uint64_t);
-    auto* local = static_cast<uint64_t*>(net_.at(offset, mutations.size() * sizeof(uint64_t)));
     for (size_t i = 0; i < mutations.size(); ++i) {
-        local[i] = words[i];
-        ring_[(begin + i) % ring_.size()] = {begin + i, mutations[i]};
+        const auto& command = mutations[i];
+        words[i * stride] = pack_mu_command(command);
+        if (deadlines_) {
+            if (!command.deadline_ns || message_kind(command) != Kind::Acquire)
+                throw std::invalid_argument("invalid deadline-bearing acquisition");
+            words[i * stride + 1] = command.deadline_ns;
+        }
+        ring_[(begin + i) % ring_.size()] = {begin + i, command};
     }
-    // Every batch is signaled on every follower. Its exclusive end is the
-    // CQE token. RC ordering is per QP; never infer another lane's progress.
-    const auto payload = std::span<const uint64_t>(words.data(), mutations.size());
-    for (NodeId peer : followers_)
-        net_.write_inline_words(peer, payload, offset, end, lane_);
+    const auto payload = std::span<const uint64_t>(words.data(), mutations.size() * stride);
+    std::copy(payload.begin(), payload.end(), static_cast<uint64_t*>(net_.at(offset, payload.size_bytes())));
+    // Only completion of the ordered frontier WRITE contributes to commitment.
+    for (size_t i = 0; i < followers_.size(); ++i) {
+        if (failed_[i]) continue;
+        const NodeId peer = followers_[i];
+        if (!deadlines_) {
+            net_.write_inline_words(peer, payload, offset, end, lane_);
+            continue;
+        }
+        try {
+            net_.write_published_words(peer, payload, offset, handoff_frontier_offset(net_.memory_bytes()), end);
+        } catch (const rdma::PeerUnavailable&) {
+            on_peer_failed(peer);
+        }
+    }
     progress_.posted(end);
+}
+
+void MuCompactLog::on_peer_failed(NodeId peer) {
+    const auto found = std::find(followers_.begin(), followers_.end(), peer);
+    if (!deadlines_ || found == followers_.end())
+        throw std::runtime_error("unexpected replication peer failure");
+    const size_t index = static_cast<size_t>(found - followers_.begin());
+    failed_[index] = true;
+    progress_.fail(index);
 }
 
 void MuCompactLog::on_write_complete(NodeId peer, WorkId id) {

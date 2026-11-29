@@ -60,14 +60,17 @@ void replication_loop(Shared& s, rdma::Transport& net,
                       const std::vector<NodeId>& replicas,
                       size_t lock_count, size_t prepared_window,
                       size_t window, bool profile,
-                      size_t lane, size_t lane_count, size_t replication_batch, bool gc) {
+                      size_t lane, size_t lane_count, size_t replication_batch, bool gc,
+                      HandoffDeadline deadline, bool promoted, uint64_t recovered) {
     try {
         // Half the registered log area holds 8-byte replicated headers. The
         // adjacent half holds one 8-byte marker per slot, written by the
         // completed client to the leader's NIC-exposed memory.
-        const size_t capacity = handoff_log_capacity(net.memory_bytes());
-        MuCompactLog log(net, replicas, window, capacity, lane, lane_count);
-        HandoffState state(lock_count, prepared_window, gc);
+        const bool fixed = deadline.enabled();
+        const size_t capacity = handoff_log_capacity(net.memory_bytes(), fixed);
+        MuCompactLog log(net, replicas, window, capacity, lane, lane_count,
+                         fixed, recovered, promoted ? replicas.front() : 0);
+        HandoffState state(lock_count, prepared_window, gc, deadline);
         std::deque<Message> append_pending;
         std::vector<rdma::Completion> cqes;
         cqes.reserve(64);
@@ -78,7 +81,7 @@ void replication_loop(Shared& s, rdma::Transport& net,
         // The sidecar marker region is contiguous; compute its base once
         // rather than checking offset arithmetic for every DMA-visible load.
         auto* marker_base = static_cast<uint64_t*>(net.at(
-            handoff_marker_offset(net.memory_bytes(), 0),
+            handoff_marker_offset(net.memory_bytes(), 0, fixed),
             capacity * sizeof(uint64_t)));
         const std::function<uint64_t(uint64_t)> read_marker =
             [&](uint64_t slot) {
@@ -88,7 +91,25 @@ void replication_loop(Shared& s, rdma::Transport& net,
                 return std::atomic_ref<uint64_t>(marker_base[slot])
                     .load(std::memory_order_acquire);
             };
+        const HandoffState::WriteMarker write_marker = [&](uint64_t slot, RequestId id) {
+            std::atomic_ref<uint64_t>(marker_base[slot]).store(id, std::memory_order_release);
+        };
+        // Expiration-marker copies use their own CQE token and credit budget.
+        constexpr WorkId expiry_copy = 1ULL << 47;
+        struct Copies {
+            NodeId peer;
+            std::deque<std::pair<uint64_t, RequestId>> pending;
+            size_t inflight = 0;
+        };
+        std::vector<Copies> copies;
+        if (fixed)
+            for (NodeId peer : replicas)
+                if (peer != net.self() && !net.peer_failed(peer))
+                    copies.push_back({peer, {}, 0});
         auto publish_retirement = [&](HandoffStep&& step) {
+            for (auto& copy : copies)
+                if (!net.peer_failed(copy.peer))
+                    copy.pending.insert(copy.pending.end(), step.expired.begin(), step.expired.end());
             for (const auto& action : step.actions) {
                 submit_action(s, action);
                 ++emitted;
@@ -105,6 +126,18 @@ void replication_loop(Shared& s, rdma::Transport& net,
         while (!s.stopped.load(std::memory_order_acquire)) {
             net.poll_replication_into(cqes, 64, lane);
             for (const auto& c : cqes) {
+                if (c.kind == rdma::CompletionKind::PeerFailed && fixed) {
+                    log.on_peer_failed(c.peer);
+                    continue;
+                }
+                if (c.kind == rdma::CompletionKind::Write && c.work_id == expiry_copy && fixed) {
+                    auto it = std::find_if(copies.begin(), copies.end(),
+                                           [&](const auto& p) { return p.peer == c.peer; });
+                    if (it == copies.end() || !it->inflight)
+                        throw std::runtime_error("unexpected expiration marker completion");
+                    --it->inflight;
+                    continue;
+                }
                 if (c.kind != rdma::CompletionKind::Write)
                     throw std::runtime_error("unexpected handoff replication CQE");
                 log.on_write_complete(c.peer, c.work_id);
@@ -116,7 +149,7 @@ void replication_loop(Shared& s, rdma::Transport& net,
             // if no further acquisition or replication completion arrives.
             const auto now = Clock::now();
             if (now >= next_retirement_scan) {
-                publish_retirement(state.retire(read_marker));
+                publish_retirement(state.retire(read_marker, fixed ? HandoffDeadline::now() : 0, write_marker));
                 // Space complete scans apart even if a scan itself is costly.
                 next_retirement_scan = Clock::now() + kRetirementScanPeriod;
             }
@@ -126,7 +159,7 @@ void replication_loop(Shared& s, rdma::Transport& net,
             // before each new commit gets assigned its immediate predecessor.
             while (auto committed = log.next_committed()) {
                 publish_retirement(state.retire_lock(
-                    committed->command.lock_id, read_marker));
+                    committed->command.lock_id, read_marker, fixed ? HandoffDeadline::now() : 0, write_marker));
                 ++commits;
                 for (const auto& action : state.committed(*committed)) {
                     submit_action(s, action);
@@ -158,6 +191,21 @@ void replication_loop(Shared& s, rdma::Transport& net,
                 }
                 log.append_batch({batch.data(), count});
                 ++replication_batches;
+            }
+            for (auto& copy : copies) {
+                while (!copy.pending.empty() && copy.inflight < 32 && !net.peer_failed(copy.peer)) {
+                    const auto [slot, id] = copy.pending.front();
+                    try {
+                        net.write_inline(copy.peer, id,
+                            handoff_marker_offset(net.memory_bytes(), slot, true), expiry_copy);
+                    } catch (const rdma::PeerUnavailable&) {
+                        log.on_peer_failed(copy.peer);
+                        break;
+                    }
+                    ++copy.inflight;
+                    copy.pending.pop_front();
+                }
+                if (net.peer_failed(copy.peer)) copy.pending.clear();
             }
             max_inflight = std::max(max_inflight, log.inflight());
 
@@ -204,13 +252,13 @@ void handoff_communication_loop(
     rdma::Transport& net, NodeId self,
     const std::vector<NodeId>& clients, size_t lock_count,
     bool profile, size_t lane, size_t lane_count,
-    std::atomic<bool>& started, size_t communication_batch, bool gc) {
+    std::atomic<bool>& started, size_t communication_batch, bool gc, bool fixed) {
     // Each worker owns client-facing QPs and CQ for exactly one lane.
     // Only lane zero runs Ready/Stop barriers.
     std::vector<rdma::Completion> completions;
     completions.reserve(64);
     std::set<NodeId> ready, finished;
-    LeaderResponseBatch responses(net, self, clients, lane, lane_count, communication_batch, gc);
+    LeaderResponseBatch responses(net, self, clients, lane, lane_count, communication_batch, gc, fixed);
     while (!s.stopped.load(std::memory_order_acquire)) {
         if (lane == 0) {
             for (const auto& shard : lanes)
@@ -219,6 +267,7 @@ void handoff_communication_loop(
         }
         net.poll_communication_into(completions, 64, lane);
         for (const auto& c : completions) {
+            if (fixed && c.kind == rdma::CompletionKind::PeerFailed) continue;
             if (c.kind == rdma::CompletionKind::Send) {
                 responses.completed(c.peer, c.work_id);
                 if (profile) s.send_cqe.fetch_add(1, std::memory_order_relaxed);
@@ -239,15 +288,23 @@ void handoff_communication_loop(
                     started.store(true, std::memory_order_release);
                     for (NodeId id : clients)
                         net.send(id, message(Kind::Ready, self), 0, true, 0);
+                    if (fixed) std::cout << "HANDOFF_SERVICE_STARTED" << std::endl;
                 }
             } else if (kind == Kind::Stop && lane == 0 &&
                        started.load(std::memory_order_acquire)) {
                 if (std::find(clients.begin(), clients.end(), c.peer) == clients.end() ||
                     !finished.insert(c.peer).second)
                     throw std::runtime_error("invalid handoff shutdown");
-                if (finished.size() == clients.size())
+                if (fixed) {
+                    try {
+                        net.send(c.peer, message(Kind::Stop, self));
+                    } catch (const rdma::PeerUnavailable&) {
+                        // Retirement ACKs have already drained this client's continuations.
+                    }
+                } else if (finished.size() == clients.size()) {
                     for (NodeId id : clients)
                         net.send(id, message(Kind::Stop, self), 0, true, 0);
+                }
             } else if ((kind == Kind::Acquire) &&
                        started.load(std::memory_order_acquire)) {
                 if (std::find(clients.begin(), clients.end(), c.peer) == clients.end() ||
@@ -255,6 +312,8 @@ void handoff_communication_loop(
                     lock_lane(m.lock_id, lane_count) != lane)
                     throw std::runtime_error("handoff mutation routed to wrong lane");
                 (void)pack_mu_command(m);
+                if (fixed && !m.deadline_ns)
+                    throw std::runtime_error("acquisition without a fixed deadline");
                 if (!s.requests.try_push(m))
                     throw std::runtime_error("handoff lane request queue capacity exceeded");
                 if (profile) s.acquire_rx.fetch_add(1, std::memory_order_relaxed);
@@ -274,7 +333,8 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
                         size_t lock_count, size_t prepared_window,
                         size_t inflight_window, bool profile,
                         size_t lane_count, size_t replication_batch,
-                        size_t communication_batch, bool gc) {
+                        size_t communication_batch, bool gc, HandoffDeadline deadline,
+                        bool promoted, uint64_t recovered) {
     if (!replication_batch || replication_batch > MuCompactLog::max_batch ||
         !communication_batch || communication_batch > LeaderResponseBatch::drain_limit)
         throw std::invalid_argument("invalid leader batch size");
@@ -286,14 +346,27 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
     workers.reserve(2 * lane_count - 1);
     for (size_t lane = 0; lane < lane_count; ++lane)
         lanes.push_back(std::make_unique<Shared>());
-    std::atomic<bool> started{false};
+    std::atomic<bool> started{promoted};
+    if (promoted) {
+        for (NodeId client : clients) {
+            auto ready = message(Kind::RecoveryReady, self);
+            ready.position = recovered;
+            try {
+                net.send(client, ready);
+            } catch (const rdma::PeerUnavailable&) {
+                // The barrier already resolved all leases of this client.
+            }
+        }
+        std::cout << "HANDOFF_SERVICE_STARTED" << std::endl;
+    }
     // Join workers before destroying their shared start flag.
     JoinWorkers join{lanes, workers};
     for (size_t lane = 0; lane < lane_count; ++lane) {
         Shared* shard = lanes[lane].get();
         workers.emplace_back([&, shard, lane] {
             replication_loop(*shard, net, replicas, lock_count, prepared_window,
-                             inflight_window, profile, lane, lane_count, replication_batch, gc);
+                             inflight_window, profile, lane, lane_count, replication_batch, gc,
+                             deadline, promoted, recovered);
         });
     }
     for (size_t lane = 1; lane < lane_count; ++lane) {
@@ -301,7 +374,7 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
         workers.emplace_back([&, shard, lane] {
             try {
                 handoff_communication_loop(*shard, lanes, net, self,
-                    clients, lock_count, profile, lane, lane_count, started, communication_batch, gc);
+                    clients, lock_count, profile, lane, lane_count, started, communication_batch, gc, deadline.enabled());
             } catch (...) {
                 shard->report_failure(std::current_exception());
             }
@@ -309,6 +382,6 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
     }
     // Lane zero's control loop owns the start/stop barrier.
     handoff_communication_loop(*lanes.front(), lanes, net, self, clients,
-                    lock_count, profile, 0, lane_count, started, communication_batch, gc);
+                    lock_count, profile, 0, lane_count, started, communication_batch, gc, deadline.enabled());
 }
 } // namespace lock

@@ -19,11 +19,13 @@ public:
     static constexpr size_t max_batch = 16;
     MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
                  size_t window, size_t capacity_limit = 0,
-                 size_t lane = 0, size_t lane_count = 1);
+                 size_t lane = 0, size_t lane_count = 1,
+                 bool deadlines = false, uint64_t recovered = 0, NodeId old_leader = 0);
     // The caller gathers only work already available, up to this limit.
     // Zero means backpressure from the commit ring or a follower SQ.
     size_t available() const;
     void append_batch(std::span<const Message> mutations);
+    void on_peer_failed(NodeId peer);
     void on_write_complete(NodeId peer, WorkId work_id);
     std::optional<Committed> next_committed();
     size_t inflight() const { return progress_.posted() - applied_; }
@@ -40,5 +42,7 @@ private:
     ReplicationProgress progress_;
     size_t lane_;
     uint64_t applied_ = 0;
+    bool deadlines_;
+    std::vector<bool> failed_;
 };
 } // namespace lock

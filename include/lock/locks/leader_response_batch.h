@@ -22,9 +22,10 @@ public:
     static constexpr size_t sq_credit = 512;
     LeaderResponseBatch(rdma::Transport& net, NodeId self,
                         const std::vector<NodeId>& clients, size_t lane,
-                        size_t lane_count, size_t batch_size, bool gc = false)
+                        size_t lane_count, size_t batch_size, bool gc = false,
+                        bool recover_disconnects = false)
         : net_(net), self_(self), lane_(lane), lane_count_(lane_count),
-          batch_size_(batch_size), gc_(gc), peers_(clients.size()) {
+          batch_size_(batch_size), gc_(gc), recover_disconnects_(recover_disconnects), peers_(clients.size()) {
         if (!batch_size || batch_size > drain_limit)
             throw std::invalid_argument("invalid leader communication batch");
         index_.fill(-1);
@@ -54,6 +55,7 @@ public:
                     throw std::runtime_error("leader response routed to wrong lane");
                 a.message.sender = self_;
                 auto& p = client(a.destination);
+                if (recover_disconnects_ && net_.peer_failed(p.peer)) continue;
                 if (gc_ && message_kind(a.message) == Kind::ReleaseAck) {
                     if (request_node(a.message.request) != a.destination)
                         throw std::runtime_error("GC action destination mismatch");
@@ -71,6 +73,12 @@ public:
         if (!staged_) return 0;
         size_t sent = 0;
         for (auto& p : peers_) {
+            if (recover_disconnects_ && net_.peer_failed(p.peer)) {
+                staged_ -= p.messages.size() - p.cursor;
+                p.messages.clear();
+                p.cursor = 0;
+                continue;
+            }
             while (p.cursor < p.messages.size()) {
                 const size_t room = sq_credit -
                     (p.progress.posted() - p.progress.completed());
@@ -78,7 +86,14 @@ public:
                                                p.messages.size() - p.cursor});
                 if (!count) break;
                 const WorkId end = p.progress.posted() + count;
-                net_.send_batch(p.peer, {p.messages.data() + p.cursor, count}, end, lane_);
+                try {
+                    net_.send_batch(p.peer, {p.messages.data() + p.cursor, count}, end, lane_);
+                } catch (const rdma::PeerUnavailable&) {
+                    if (!recover_disconnects_) throw;
+                    staged_ -= p.messages.size() - p.cursor;
+                    p.cursor = p.messages.size();
+                    break;
+                }
                 p.progress.post(end);
                 p.cursor += count;
                 sent += count;
@@ -115,7 +130,7 @@ private:
     rdma::Transport& net_;
     NodeId self_;
     size_t lane_, lane_count_, batch_size_, staged_ = 0;
-    bool gc_;
+    bool gc_, recover_disconnects_;
     std::array<int, 256> index_;
     std::vector<PeerState> peers_;
 };

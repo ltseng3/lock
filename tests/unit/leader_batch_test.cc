@@ -1,4 +1,5 @@
 #include "lock/locks/leader_response_batch.h"
+#include "lock/locks/handoff_state.h"
 #include "lock/locks/mu_compact_log.h"
 #include "lock/locks/handoff_layout.h"
 #include <array>
@@ -50,12 +51,18 @@ void* Transport::at(size_t offset, size_t length) {
         throw std::out_of_range("fake log");
     return reinterpret_cast<char*>(impl_->words.data()) + offset;
 }
+bool Transport::peer_failed(NodeId) const { return false; }
 size_t Transport::memory_bytes() const { return impl_->cfg.memory_bytes; }
 size_t Transport::remote_memory_bytes(NodeId) const { return memory_bytes(); }
 NodeId Transport::self() const { return impl_->cfg.self; }
 void Transport::write_inline_words(NodeId peer, std::span<const uint64_t> words,
                                    size_t offset, WorkId end, size_t lane) {
     writes.push_back({peer, {words.begin(), words.end()}, offset, end, lane});
+}
+void Transport::write_published_words(NodeId peer, std::span<const uint64_t> words,
+                                     size_t offset, size_t frontier, WorkId end) {
+    writes.push_back({peer, {words.begin(), words.end()}, offset, end, 0});
+    writes.push_back({peer, {end}, frontier, end, 0});
 }
 void Transport::send_batch(NodeId peer, std::span<const Message> messages,
                            WorkId end, size_t lane) {
@@ -137,6 +144,50 @@ void test_log(rdma::Transport& net) {
     rejected([&] { log.on_write_complete(3, 7); });
     rejected([&] { log.on_write_complete(5, 7); });
 }
+void test_fixed_deadline_log(rdma::Transport& net) {
+    writes.clear();
+    MuCompactLog log(net, {1, 2, 3}, 128, 128, 0, 1, true, 4, 2);
+    auto item = acquire(8);
+    item.deadline_ns = 5'000'000;
+    log.append_batch({&item, 1});
+    require(!log.next_committed());
+    require(writes.size() == 2 && writes.front().peer == 3);
+    require(writes.front().words == std::vector<uint64_t>({pack_mu_command(item), item.deadline_ns}));
+    require(writes.front().offset == handoff_deadline_record_offset(net.memory_bytes(), 4));
+    require(writes.back().words == std::vector<uint64_t>({5}));
+    require(writes.back().offset == handoff_frontier_offset(net.memory_bytes()));
+    log.on_write_complete(3, 5);
+    const auto committed = log.next_committed();
+    require(committed && committed->global_slot == 4 && committed->command.deadline_ns == item.deadline_ns);
+    require(!log.next_committed());
+    rejected([&] { log.on_peer_failed(3); });
+}
+
+void test_expired_middle_request() {
+    const HandoffDeadline time{100, 2, 3, 0};
+    require(time.can_start(94, 100) && !time.can_start(95, 100));
+    require(!time.expired(101, 100) && time.expired(102, 100));
+    HandoffState state(2, 4, false, time);
+    std::array<RequestId, 3> markers{};
+    for (size_t i = 0; i < markers.size(); ++i) {
+        auto item = acquire(i + 1);
+        item.deadline_ns = i == 1 ? 100 : 300;
+        state.admit(item);
+        auto actions = state.committed({i, item});
+        require(actions.front().message.other == (i ? acquire(i).request : 0));
+    }
+    auto read = [&](uint64_t slot) { return markers.at(slot); };
+    auto write = [&](uint64_t slot, RequestId id) { markers.at(slot) = id; };
+    auto step = state.retire(read, 102, write);
+    require(markers[1] == acquire(2).request && step.expired.size() == 1 && step.actions.empty());
+    markers[0] = acquire(1).request;
+    step = state.retire(read, 103, write);
+    require(step.actions.size() == 3);
+    require(message_kind(step.actions.back().message) == Kind::Grant);
+    require(step.actions.back().message.request == acquire(3).request);
+    require(state.retire(read, 104, write).actions.empty());
+}
+
 void test_gc_responses(rdma::Transport& net) {
     sends.clear();
     LeaderResponseBatch batch(net, 1, {6,7}, 1, 2, 8, true);
@@ -195,6 +246,8 @@ int main() {
     lock::rdma::Transport net(cfg);
     test_progress();
     test_log(net);
+    test_fixed_deadline_log(net);
+    test_expired_middle_request();
     test_gc_responses(net);
     test_responses(net);
 }

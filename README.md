@@ -16,3 +16,109 @@ The project accepts **CMake 3.16.3** (the Ubuntu 20.04 system version). It still
 requires a compiler and standard library implementing C++20; GCC 10 or newer is
 recommended. If the system C++ compiler is too old, install `g++-10` and use
 `CXX=g++-10 cmake -S . -B build` to configure a **fresh** build directory.
+
+## Fixed-deadline Handoff developer guide
+
+The fixed-deadline Handoff mode implements the push protocol and Algorithm 4
+from the MuLock v0.5 reference. Its recovery configuration uses three replicas,
+one replication lane, a single controller-triggered promotion, and crash-stop
+clients. The replica order in the topology names the original leader,
+replacement, and witness. The benchmark's optional protected WRITE targets the
+witness, which stays online in the leader and client crash suites.
+
+### Protocol and code
+
+- **Acquire and authorize.** The client assigns a fresh request ID and an
+  absolute deadline at submission. Mu exposes the record after a quorum
+  completes replication. The leader sends `ORDER` and, for a contended push
+  acquisition, sends `NEXT` to its immediate predecessor on that key. A
+  predecessor-free `ORDER`, a matching `HANDOFF`, or a matching leader `GRANT`
+  after `ORDER` authorizes the client once. See
+  [handoff_state.cc](src/locks/handoff_state.cc) and
+  [client.cc](src/bench/client.cc).
+- **Drain and release.** The client checks `now + clock_error + work_bound < E`
+  before it issues any protected effects. After the work drains or is skipped,
+  a valid `NEXT` lets it send `HANDOFF` independently of marker-write credits.
+  It queues an exact-ID marker WRITE to each replica with independent credits.
+  Only requests known locally to have skipped work can retry at the tail with
+  a fresh ID. See [handoff_client_recovery.cc](src/bench/handoff_client_recovery.cc).
+- **Client failure.** A leader may synthesize a release marker when
+  `now - clock_error >= E`. Transport failure can stop attempts to use a QP.
+  The deadline or a valid marker supplies the evidence that protected effects
+  have permanently ceased. The leader advances the resolved prefix per key and
+  can grant the next live request once every earlier acquisition for that key
+  has resolved. The push path defaults to a 100 µs grace before this fallback
+  grant. The leader-mediated policy sends the grant as soon as the prefix resolves.
+- **Replicate.** The fixed layout keeps a packed request and deadline together
+  in a 16-byte record, an aligned 8-byte release word per slot, and an aligned
+  publication frontier. Each RC QP writes the records before publishing its
+  frontier. The frontier completion advances the leader's quorum progress.
+  See [handoff_layout.h](include/lock/locks/handoff_layout.h) and
+  [mu_compact_log.cc](src/locks/mu_compact_log.cc).
+- **Recover.** After the supervisor confirms that the original leader has
+  exited, both survivors fence its replication QPs. The replacement repairs
+  the longer published prefix onto the shorter survivor and merges exact-ID
+  markers from both. All recovered requests must resolve by release evidence
+  or their committed deadlines before the replacement admits work. It then
+  resumes the normal leader runtime at the end of the recovered log.
+  See [handoff_recovery.cc](src/locks/handoff_recovery.cc).
+
+The testbed supplies a shared physical clock epoch, the configured maximum
+clock error on every participant, ordered RC publication with CPU/DMA-visible
+aligned marker and frontier words, and a hard work bound covering scheduling
+and outstanding effects even after a client crash. The prototype uses
+`system_clock` for deadline checks and `steady_clock` for measuring intervals.
+For the empty-section test, the deadline contract still covers scheduling
+between the check and the end of the protected section. The CloudLab suites
+contain illustrative timing values. Set them to bounds justified for your
+testbed before using the results to support a recovery claim. Keep the witness
+online for suites that issue a protected data WRITE. Log slots are append-only
+for the lifetime of a trial, and the trial must fit in the registered log area.
+
+### CloudLab smoke and recovery trials
+
+Use the experiment controller host in your topology. The first command tests
+the links and builds the branch on all hosts. The remaining commands reuse
+that deployment and write separate trial manifests.
+
+```bash
+cd ~/lock
+git fetch origin codex/handoff-fixed-deadline
+git switch --track origin/codex/handoff-fixed-deadline
+
+python3 experiments/run.py --topology experiments/topologies/apt8.json --smoke
+
+for mode in push leader-mediated client-crash leader-crash combined; do
+    python3 experiments/run.py \
+        --topology experiments/topologies/apt8.json \
+        --suite "experiments/suites/fixed-handoff-${mode}.json" \
+        --skip-deploy --skip-build --show-clients || break
+done
+```
+
+Use `--critical-section-ops 0` for an empty-section run, or keep the default
+single 8-byte WRITE. The fault timestamps are offsets from each victim's
+service-start marker. Inspect supervisor logs and `injection` in the manifest
+to confirm both faults ran in the combined trial. Choose offsets farther apart
+if testing a specific ordering. The runner checks for a completed barrier and
+successful post-promotion work in leader-crash trials. Each manifest includes
+surviving clients' throughput and latency, expired requests, leader grants,
+and the replacement's prefix recovery and barrier times. `completed` counts
+successful operations. A killed client's results are absent from the aggregate.
+
+To locate the latest manifest for each configuration after a run:
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+seen = set()
+for suite in sorted(Path("results").glob("*/suite.json"),
+                    key=lambda p: p.stat().st_mtime, reverse=True):
+    name = json.loads(suite.read_text()).get("name", "")
+    if name.startswith("fixed-handoff-") and name not in seen:
+        seen.add(name)
+        print(name, *sorted(suite.parent.rglob("manifest.json")), sep="\n  ")
+PY
+```

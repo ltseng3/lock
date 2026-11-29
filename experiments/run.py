@@ -14,8 +14,10 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 from cluster import Remote, Topology
+from recovery_control import ClientCrashControl, RecoveryControl
 from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -50,6 +52,34 @@ def cases(suite: dict):
 def arg(name: str, value) -> str:
     return f"--{name}={value}"
 
+
+def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
+    config = suite.get("fixed_handoff")
+    if config is None:
+        return
+    if (not isinstance(config, dict) or suite["backends"] != ["handoff"] or
+            len(topo.replicas) != 3 or suite.get("mu_lanes", 1) != 1 or
+            suite.get("handoff_inflight_window", 512) > 256 or
+            suite.get("handoff_gc", False) or suite.get("handoff_peer_read", False)):
+        raise ValueError("fixed Handoff requires three replicas, one lane, at most 256 inflight, no GC or peer READ")
+    for key in ("lease_us", "clock_error_us", "work_bound_us"):
+        if type(config.get(key)) is not int or config[key] < 0:
+            raise ValueError(f"fixed_handoff.{key} must be a nonnegative integer")
+    if (config["work_bound_us"] == 0 or
+            config["lease_us"] <= 2 * config["clock_error_us"] + config["work_bound_us"]):
+        raise ValueError("fixed Handoff lease must exceed twice the clock error plus the work bound")
+    if config.get("policy", "push") not in ("push", "leader"):
+        raise ValueError("fixed Handoff policy must be push or leader")
+    for key in ("leader_crash_ms", "client_crash_ms"):
+        delay = config.get(key)
+        if delay is not None and (type(delay) is not int or
+                not 0 < delay < 1000 * (suite["warmup_seconds"] + suite["duration_seconds"])):
+            raise ValueError(f"{key} must be inside the trial")
+    if config.get("client_crash_ms") is not None and (
+            config.get("victim") not in topo.clients or len(topo.clients) < 2):
+        raise ValueError("client crash requires a victim and at least one surviving client")
+
+
 def process_command(topo: Topology, node, suite: dict, case: dict,
                     smoke: bool = False) -> list[str]:
     common = [
@@ -80,6 +110,11 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     if node.role == "replica" and case["backend"] == "handoff":
         common.append(arg("handoff-inflight-window",
                           suite.get("handoff_inflight_window", 512)))
+    if "fixed_handoff" in suite and case["backend"] == "handoff":
+        fixed = suite["fixed_handoff"]
+        for key in ("lease_us", "clock_error_us", "work_bound_us"):
+            common.append(arg("handoff-" + key.replace("_", "-"), fixed[key]))
+        common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
     common += [
         arg("replicas", topo.server_ids()),
         arg("clients", topo.client_ids()),
@@ -103,12 +138,13 @@ def start_node(remote: Remote, node, remote_dir: str,
                run_name: str, argv: list[str]) -> None:
     folder = f"{remote_dir}/runs/{run_name}"
     cmd = shlex.join(argv)
-    script = (f"mkdir -p {shlex.quote(folder)} && cd {shlex.quote(remote_dir)} && "
-              f"nohup {cmd} > {shlex.quote(folder + '/node.log')} 2>&1 < /dev/null &")
-    # Keep PID and background job in the same remote shell; do not rely on ssh job control.
-    launch = (f"mkdir -p {shlex.quote(folder)}; cd {shlex.quote(remote_dir)}; "
-              f"nohup {cmd} > {shlex.quote(folder + '/node.log')} 2>&1 < /dev/null "
-              f"& echo $! > {shlex.quote(folder + '/pid')}")
+    launch_process(remote, node, remote_dir, folder, cmd, "node.log", "pid")
+
+
+def launch_process(remote, node, remote_dir, folder, cmd, log, pid):
+    launch = (f"mkdir -p {shlex.quote(folder)} && cd {shlex.quote(remote_dir)} || exit; "
+              f"nohup {cmd} > {shlex.quote(folder + '/' + log)} 2>&1 < /dev/null "
+              f"& echo $! > {shlex.quote(folder + '/' + pid)}")
     remote.command(node, launch)
 
 def wait_for(remote: Remote, nodes, folder: str, token: str, timeout: float) -> None:
@@ -152,11 +188,58 @@ def kill_node(remote: Remote, node, folder: str) -> None:
               f"kill \"$pid\" 2>/dev/null || true; fi")
     remote.command(node, script, check=False)
 
+
+def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
+    fixed = suite.get("fixed_handoff", {}) if not smoke else {}
+    leader_delay = fixed.get("leader_crash_ms")
+    client_delay = fixed.get("client_crash_ms")
+    if leader_delay is None and client_delay is None:
+        remote.parallel(topo.nodes, lambda node: start_node(
+            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke)))
+        wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
+                 min(120, suite.get("watchdog_seconds", 90)))
+        return {}
+
+    target = topo.by_id(topo.controller_node_id).rdma_ip
+    timeout = min(120, suite.get("watchdog_seconds", 90))
+    with ExitStack() as stack:
+        leader = stack.enter_context(RecoveryControl(target, topo.replicas, leader_delay, timeout)) if leader_delay else None
+        client = stack.enter_context(ClientCrashControl(target, fixed["victim"], client_delay, timeout)) if client_delay else None
+        participants = {}
+        for control in (leader, client):
+            if control:
+                participants.update((node, control) for node in control.participants)
+
+        def launch(node):
+            argv = process_command(topo, node, suite, case, smoke)
+            control = participants.get(node.id)
+            if control:
+                cmd = shlex.join(control.agent_command(node.id, folder, argv))
+                launch_process(remote, node, remote_dir, folder, cmd, "control.log", "launcher.pid")
+            else:
+                start_node(remote, node, remote_dir, name, argv)
+
+        remote.parallel(topo.nodes, launch)
+        for control in (leader, client):
+            if control:
+                control.arm()
+        # Run both timers concurrently. Either fault can happen first.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            events = {}
+            if leader:
+                events["leader"] = pool.submit(leader.crash_and_promote)
+            if client:
+                events["client"] = pool.submit(client.crash)
+            injection = {kind: event.result() for kind, event in events.items()}
+        return injection
+
 def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
              remote_dir: str, output_dir: pathlib.Path, smoke: bool = False) -> dict:
     name = ("smoke" if smoke else
             f"{case['backend']}-{case['distribution']}-k{case.get('workers', 1)}-w{case['outstanding']}"
             f"-l{case['locks']}-cs{case['critical_section_ops']}-gc{case['handoff_gc']}-r{case['repeat']}")
+    if "fixed_handoff" in suite:
+        name = f"{name}-{output_dir.name}"
     folder = f"{remote_dir}/runs/{name}"
     result_dir = output_dir / name
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -169,15 +252,23 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
         manifest["dry_run"] = True
         (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         return manifest
+    fixed = suite.get("fixed_handoff", {}) if not smoke else {}
+    supervisors = (set(topo.replicas) if fixed.get("leader_crash_ms") else set())
+    if fixed.get("client_crash_ms"):
+        supervisors.add(fixed["victim"])
     try:
-        remote.parallel(topo.nodes, lambda node: start_node(
-            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke)))
-        wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
-                 min(120, suite.get("watchdog_seconds", 90)))
+        injection = launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke)
+        if injection:
+            manifest["injection"] = injection
+        victim = injection.get("client", {}).get("failed")
+        survivors = tuple(n for n in topo.clients if n != victim)
+        if "leader" in injection:
+            wait_for(remote, (topo.by_id(topo.replicas[1]),), folder,
+                     "HANDOFF_RECOVERY_RESULT ", suite["watchdog_seconds"])
         if not smoke:
             duration = (suite["warmup_seconds"] + suite["duration_seconds"] +
                         suite["watchdog_seconds"])
-            wait_for(remote, tuple(topo.by_id(n) for n in topo.clients),
+            wait_for(remote, tuple(topo.by_id(n) for n in survivors),
                      folder, "RESULT ", duration)
         if not smoke:
             # Fetch all eight logs concurrently; serial SSH calls dominate short trials.
@@ -190,7 +281,14 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 if any(line.startswith("ERROR ") for line in log.splitlines()):
                     raise RuntimeError(f"node {node_id} reported a runtime error")
             results = []
-            for node_id in topo.clients:
+            if "leader" in injection:
+                prefix = "HANDOFF_RECOVERY_RESULT "
+                recovered = [line[len(prefix):] for line in logs[topo.replicas[1]].splitlines()
+                             if line.startswith(prefix)]
+                if len(recovered) != 1:
+                    raise ValueError("replacement must report exactly one completed barrier")
+                manifest["recovery"] = json.loads(recovered[0])
+            for node_id in survivors:
                 log = logs[node_id]
                 found = [line.split("RESULT ", 1)[1] for line in log.splitlines()
                          if line.startswith("RESULT ")]
@@ -215,6 +313,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         record["completed"] > record["latency_sample_capacity"]):
                     raise ValueError(f"invalid latency sample accounting from node {node_id}")
                 results.append(record)
+            if "leader" in injection and not any(r.get("completed_after_promotion", 0) for r in results):
+                raise ValueError("no useful work completed after promotion")
             manifest["client_results"] = results
             if suite.get("profile_leader", False) and case["backend"] in ("mu", "handoff"):
                 prefix = ("LEADER_PROFILE " if case["backend"] == "mu"
@@ -242,6 +342,16 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 except Exception as exc:
                     manifest.setdefault("collection_errors", []).append(
                         f"node {node.id}: {exc}")
+        for node_id in supervisors:
+            node = topo.by_id(node_id)
+            try:
+                remote.collect(node, folder + "/control.log", result_dir / f"control-{node_id}.log")
+            except Exception as exc:
+                manifest.setdefault("collection_errors", []).append(str(exc))
+            finally:
+                control_pid = shlex.quote(folder + "/control.pid")
+                remote.command(node, f'if test -f {control_pid}; then kill "$(cat {control_pid})" 2>/dev/null || true; fi',
+                               check=False)
         with ThreadPoolExecutor(max_workers=len(topo.nodes)) as pool:
             tasks = [(node, pool.submit(kill_node, remote, node, folder))
                      for node in topo.nodes]
@@ -353,6 +463,7 @@ def main() -> int:
         raise ValueError("suite replica count does not match topology")
     if not 1 <= suite.get("mu_lanes", 1) <= 8:
         raise ValueError("mu_lanes must be 1..8")
+    validate_fixed_handoff(topo, suite)
     commit = sha()
     remote_dir = args.remote_dir or f"/tmp/lock-{commit[:12]}"
     if not remote_dir.startswith("/tmp/lock-"):
@@ -402,6 +513,10 @@ def main() -> int:
                 writer.writerow(record["summary"])
                 output.flush()
                 print("METRICS", format_summary(record["summary"]), flush=True)
+                if "recovery" in record:
+                    print("RECOVERY", json.dumps(record["recovery"]), flush=True)
+                if "injection" in record:
+                    print("INJECTION", json.dumps(record["injection"]), flush=True)
                 for line in record.get("leader_profile", []):
                     print(line, flush=True)
                 if args.show_clients:

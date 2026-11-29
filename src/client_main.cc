@@ -60,6 +60,14 @@ int main(int argc, char** argv) {
         cfg.handoff_gc = gc != 0;
         if (cfg.handoff_peer_read && cfg.backend != lock::Backend::Handoff)
             throw std::invalid_argument("peer READ is only supported by handoff");
+        cfg.deadline = lock::handoff_deadline_options(opt);
+        if (cfg.deadline.enabled()) {
+            if (cfg.backend != lock::Backend::Handoff || cfg.replicas.size() != 3 ||
+                cfg.mu_lanes != 1 || cfg.handoff_gc || cfg.handoff_peer_read)
+                throw std::invalid_argument("invalid fixed-deadline Handoff client configuration");
+            net_cfg.client_lane_peers = {cfg.replicas[0], cfg.replicas[1]};
+            net_cfg.recover_disconnects = true;
+        }
         lock::rdma::Transport net(net_cfg);
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;

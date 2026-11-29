@@ -137,6 +137,8 @@ struct Transport::Impl {
         uint32_t psn = 0;
         uint32_t unsignaled_posted = 0;
         bool client_lanes = false;
+        bool failed = false;
+        bool failure_reported = false;
         std::vector<ExtraQp> extra_qps;
         Bootstrap remote{};
     };
@@ -153,11 +155,28 @@ struct Transport::Impl {
     size_t recv_next = 0x40000;
     size_t scratch_next = 0;
     bool connected = false;
+    void check_post(Connection& c, int error, const char* action) {
+        if (!error) return;
+        if (cfg.recover_disconnects) {
+            ibv_qp_attr attr{};
+            ibv_qp_init_attr init{};
+            if (!ibv_query_qp(c.qp, &attr, IBV_QP_STATE, &init) &&
+                attr.qp_state == IBV_QPS_ERR) {
+                c.failed = true;
+                throw PeerUnavailable(action);
+            }
+        }
+        check(false, action);
+    }
+    void require_peer(const Connection& c) const {
+        if (c.failed) throw PeerUnavailable("RDMA peer unavailable");
+    }
     explicit Impl(Config c) : cfg(std::move(c)) {
         if (!cfg.self || cfg.self > 255 || cfg.memory_bytes < kScratchOffset + 4096)
             throw std::invalid_argument("invalid local ID or registered memory size");
-        if (cfg.replication_lanes < 1 || cfg.replication_lanes > 8)
-            throw std::invalid_argument("replication lane count must be 1..8");
+        if (cfg.replication_lanes < 1 || cfg.replication_lanes > 8 ||
+            (cfg.recover_disconnects && cfg.replication_lanes != 1))
+            throw std::invalid_argument("invalid RDMA lane count");
         scratch_next = cfg.memory_bytes - 16ULL * 1024 * 1024;
         if (!cfg.communication_batch || cfg.communication_batch > 64)
             throw std::invalid_argument("communication batch must be 1..64");
@@ -352,7 +371,16 @@ struct Transport::Impl {
             wr.next = i + 1 < slots.size() ? &wrs[i + 1] : nullptr;
         }
         ibv_recv_wr* bad = nullptr;
-        check(!ibv_post_recv(qp, wrs.data(), &bad), "post receive batch");
+        const int error = ibv_post_recv(qp, wrs.data(), &bad);
+        if (connected && cfg.recover_disconnects) {
+            try {
+                check_post(c, error, "post receive batch");
+            } catch (const PeerUnavailable&) {
+                // Any queued receives on this failed QP will be flushed.
+            }
+        } else {
+            check(!error, "post receive batch");
+        }
     }
     void post_recv(NodeId peer, uint32_t slot, size_t lane = 0) {
         post_recv_batch(peer, std::span<const uint32_t>(&slot, 1), lane);
@@ -375,7 +403,7 @@ struct Transport::Impl {
               IBV_QP_MIN_RNR_TIMER), "modify QP RTR");
         ibv_qp_attr rts{};
         rts.qp_state = IBV_QPS_RTS;
-        rts.timeout = 14; rts.retry_cnt = 7; rts.rnr_retry = 7;
+        rts.timeout = 14; rts.retry_cnt = 7; rts.rnr_retry = cfg.recover_disconnects ? 6 : 7;
         rts.sq_psn = local_psn; rts.max_rd_atomic = 1;
         check(!ibv_modify_qp(qp, &rts, IBV_QP_STATE | IBV_QP_TIMEOUT |
               IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
@@ -384,15 +412,17 @@ struct Transport::Impl {
     void handshake(int fd, NodeId expected) {
         auto& c = conn(expected);
         const size_t lanes = c.extra_qps.size() + 1;
+        const auto features = static_cast<uint32_t>(lanes) |
+                              (cfg.recover_disconnects ? 1u << 16 : 0);
         Bootstrap mine{kMagic, kWireVersion, cfg.self, c.qp->qp_num,
-                       c.psn, mr->rkey, lid, static_cast<uint32_t>(lanes),
+                       c.psn, mr->rkey, lid, features,
                        reinterpret_cast<uint64_t>(mem), cfg.memory_bytes};
         Bootstrap theirs{};
         send_all(fd, &mine, sizeof(mine));
         read_all(fd, &theirs, sizeof(theirs));
         if (theirs.magic != kMagic || theirs.version != kWireVersion ||
             theirs.node != expected || theirs.bytes < kScratchOffset + 4096 ||
-            theirs.lid == 0 || theirs.reserved != lanes)
+            theirs.lid == 0 || theirs.reserved != features)
             throw std::runtime_error("RDMA peer lane/bootstrap mismatch");
         c.remote = theirs;
         connect_qp(c.qp, c.psn, theirs);
@@ -472,6 +502,7 @@ void Transport::send(NodeId peer, const Message& msg, WorkId id,
                      bool signal, size_t lane) {
     auto& x = *impl_; auto& c = x.conn(peer);
     if (!x.connected) throw std::runtime_error("RDMA send before connect");
+    x.require_peer(c);
     if (lane && (!c.client_lanes || lane > c.extra_qps.size()))
         throw std::invalid_argument("client communication QP lane not configured");
     ibv_qp* qp = lane ? c.extra_qps[lane - 1].qp : c.qp;
@@ -486,7 +517,7 @@ void Transport::send(NodeId peer, const Message& msg, WorkId id,
     wr.sg_list = &sge; wr.num_sge = 1;
     wr.opcode = IBV_WR_SEND;
     wr.send_flags = IBV_SEND_INLINE | (signaled ? IBV_SEND_SIGNALED : 0);
-    check(!ibv_post_send(qp, &wr, &bad), "post SEND");
+    x.check_post(c, ibv_post_send(qp, &wr, &bad), "post SEND");
     unsignaled = signaled ? 0 : unsignaled + 1;
 }
 bool Transport::write(NodeId peer, const void* p, size_t bytes,
@@ -495,6 +526,7 @@ bool Transport::write(NodeId peer, const void* p, size_t bytes,
     x.verify_remote(peer, offset, bytes);
     if (!x.is_local(p, bytes)) throw std::invalid_argument("WRITE source is not registered");
     auto& c = x.conn(peer);
+    x.require_peer(c);
     const bool signaled = signal || c.unsignaled_posted >= 15;
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uintptr_t>(p); sge.length = static_cast<uint32_t>(bytes);
@@ -505,7 +537,7 @@ bool Transport::write(NodeId peer, const void* p, size_t bytes,
     wr.send_flags = signaled ? IBV_SEND_SIGNALED : 0;
     wr.wr.rdma.remote_addr = c.remote.base + offset;
     wr.wr.rdma.rkey = c.remote.rkey;
-    check(!ibv_post_send(c.qp, &wr, &bad), "post WRITE");
+    x.check_post(c, ibv_post_send(c.qp, &wr, &bad), "post WRITE");
     c.unsignaled_posted = signaled ? 0 : c.unsignaled_posted + 1;
     return signaled;
 }
@@ -516,6 +548,7 @@ bool Transport::write_inline(NodeId peer, uint64_t value, size_t offset,
         throw std::invalid_argument("unaligned Mu inline WRITE offset");
     x.verify_remote(peer, offset, sizeof(uint64_t));
     auto& c = x.conn(peer);
+    x.require_peer(c);
     if (lane > c.extra_qps.size())
         throw std::out_of_range("replication QP lane not configured");
     ibv_qp* qp = lane ? c.extra_qps[lane - 1].qp : c.qp;
@@ -533,7 +566,7 @@ bool Transport::write_inline(NodeId peer, uint64_t value, size_t offset,
     wr.send_flags = IBV_SEND_INLINE | (signaled ? IBV_SEND_SIGNALED : 0);
     wr.wr.rdma.remote_addr = c.remote.base + offset;
     wr.wr.rdma.rkey = c.remote.rkey;
-    check(!ibv_post_send(qp, &wr, &bad), "post inline WRITE");
+    x.check_post(c, ibv_post_send(qp, &wr, &bad), "post inline WRITE");
     unsignaled = signaled ? 0 : unsignaled + 1;
     return signaled;
 }
@@ -544,6 +577,7 @@ void Transport::write_inline_words(NodeId peer, std::span<const uint64_t> words,
         throw std::invalid_argument("invalid compact inline WRITE batch");
     x.verify_remote(peer, offset, words.size_bytes());
     auto& c = x.conn(peer);
+    x.require_peer(c);
     if (lane > c.extra_qps.size() || c.client_lanes)
         throw std::invalid_argument("invalid replication batch QP");
     ibv_qp* qp = lane ? c.extra_qps[lane - 1].qp : c.qp;
@@ -557,11 +591,12 @@ void Transport::write_inline_words(NodeId peer, std::span<const uint64_t> words,
     wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
     wr.wr.rdma.remote_addr = c.remote.base + offset;
     wr.wr.rdma.rkey = c.remote.rkey;
-    check(!ibv_post_send(qp, &wr, &bad), "post compact WRITE batch");
+    x.check_post(c, ibv_post_send(qp, &wr, &bad), "post compact WRITE batch");
 }
 void Transport::send_batch(NodeId peer, std::span<const Message> messages,
                            WorkId end, size_t lane) {
     auto& x = *impl_; auto& c = x.conn(peer);
+    x.require_peer(c);
     if (!x.connected || !c.client_lanes || lane > c.extra_qps.size() ||
         messages.empty() || messages.size() > 64 || !end)
         throw std::invalid_argument("invalid client SEND batch");
@@ -582,20 +617,21 @@ void Transport::send_batch(NodeId peer, std::span<const Message> messages,
     }
     ibv_send_wr* bad = nullptr;
     // On partial posting, stop the run rather than retry and duplicate SENDs.
-    check(!ibv_post_send(qp, wrs.data(), &bad), "post client SEND batch");
+    x.check_post(c, ibv_post_send(qp, wrs.data(), &bad), "post client SEND batch");
     (lane ? c.extra_qps[lane - 1].unsignaled_posted : c.unsignaled_posted) = 0;
 }
-void Transport::read_word(NodeId peer, uint64_t* result, size_t offset,
-                          WorkId id) {
+void Transport::read_range(NodeId peer, void* result, size_t bytes,
+                           size_t offset, WorkId id) {
     auto& x = *impl_;
-    x.verify_remote(peer, offset, sizeof(uint64_t));
-    if ((offset % 8) || !x.is_local(result, sizeof(uint64_t)) ||
+    x.verify_remote(peer, offset, bytes);
+    if ((offset % 8) || !bytes || bytes > UINT32_MAX || !x.is_local(result, bytes) ||
         (reinterpret_cast<uintptr_t>(result) % 8))
         throw std::invalid_argument("READ result and remote offset must be aligned");
     auto& c = x.conn(peer);
+    x.require_peer(c);
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uintptr_t>(result);
-    sge.length = sizeof(uint64_t); sge.lkey = x.mr->lkey;
+    sge.length = static_cast<uint32_t>(bytes); sge.lkey = x.mr->lkey;
     ibv_send_wr wr{}, *bad = nullptr;
     wr.wr_id = encode(Tag::Read, peer, id);
     wr.sg_list = &sge; wr.num_sge = 1;
@@ -603,9 +639,56 @@ void Transport::read_word(NodeId peer, uint64_t* result, size_t offset,
     wr.send_flags = IBV_SEND_SIGNALED;
     wr.wr.rdma.remote_addr = c.remote.base + offset;
     wr.wr.rdma.rkey = c.remote.rkey;
-    check(!ibv_post_send(c.qp, &wr, &bad), "post READ");
+    x.check_post(c, ibv_post_send(c.qp, &wr, &bad), "post READ");
     c.unsignaled_posted = 0;
 }
+void Transport::read_word(NodeId peer, uint64_t* result, size_t offset, WorkId id) {
+    read_range(peer, result, sizeof(*result), offset, id);
+}
+bool Transport::peer_failed(NodeId peer) const {
+    return impl_->conn(peer).failed;
+}
+void Transport::fence_peer(NodeId peer) {
+    auto& x = *impl_;
+    auto& c = x.conn(peer);
+    if (!x.cfg.recover_disconnects || !c.extra_qps.empty())
+        throw std::logic_error("fencing requires fixed-deadline transport");
+    c.failed = c.failure_reported = true;
+    if (c.qp) {
+        check(!ibv_destroy_qp(c.qp), "fence old leader QP");
+        c.qp = nullptr;
+    }
+}
+void Transport::write_published_words(NodeId peer, std::span<const uint64_t> words,
+                                     size_t offset, size_t frontier_offset, WorkId end) {
+    auto& x = *impl_;
+    auto& c = x.conn(peer);
+    x.require_peer(c);
+    if (words.empty() || words.size() > 16 || !end || offset % 8 || frontier_offset % 8)
+        throw std::invalid_argument("invalid deadline replication batch");
+    x.verify_remote(peer, offset, words.size_bytes());
+    x.verify_remote(peer, frontier_offset, sizeof(end));
+    ibv_sge sges[2]{};
+    sges[0].addr = reinterpret_cast<uintptr_t>(words.data());
+    sges[0].length = static_cast<uint32_t>(words.size_bytes());
+    sges[1].addr = reinterpret_cast<uintptr_t>(&end);
+    sges[1].length = sizeof(end);
+    ibv_send_wr wrs[2]{}, *bad = nullptr;
+    for (size_t i = 0; i < 2; ++i) {
+        wrs[i].wr_id = encode(Tag::Write, peer, i ? end : 0);
+        wrs[i].sg_list = &sges[i];
+        wrs[i].num_sge = 1;
+        wrs[i].opcode = IBV_WR_RDMA_WRITE;
+        wrs[i].send_flags = IBV_SEND_INLINE | (i ? IBV_SEND_SIGNALED : 0);
+        wrs[i].wr.rdma.remote_addr = c.remote.base + (i ? frontier_offset : offset);
+        wrs[i].wr.rdma.rkey = c.remote.rkey;
+    }
+    // Paired record words reach the replica before the atomic frontier.
+    wrs[0].next = &wrs[1];
+    x.check_post(c, ibv_post_send(c.qp, wrs, &bad), "post deadline records and frontier");
+    c.unsignaled_posted = 0;
+}
+
 void Transport::compare_swap(NodeId peer, uint64_t* result, size_t offset,
                              uint64_t expected, uint64_t desired, WorkId id) {
     auto& x = *impl_;
@@ -664,9 +747,24 @@ void Transport::poll_on_cq(std::vector<Completion>& result, int batch,
     result.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         auto& w = wc[i];
+        NodeId peer = static_cast<NodeId>((w.wr_id >> 48) & 0xff);
+        if (x.cfg.recover_disconnects) {
+            auto& connection = x.conn(peer);
+            if (w.status == IBV_WC_RETRY_EXC_ERR || w.status == IBV_WC_RNR_RETRY_EXC_ERR)
+                connection.failed = true;
+            if (connection.failed) {
+                if (w.status != IBV_WC_SUCCESS && w.status != IBV_WC_WR_FLUSH_ERR &&
+                    w.status != IBV_WC_RETRY_EXC_ERR && w.status != IBV_WC_RNR_RETRY_EXC_ERR)
+                    throw std::runtime_error(ibv_wc_status_str(w.status));
+                if (!connection.failure_reported) {
+                    connection.failure_reported = true;
+                    result.push_back({CompletionKind::PeerFailed, peer});
+                }
+                continue;
+            }
+        }
         if (w.status != IBV_WC_SUCCESS)
             throw std::runtime_error(std::string("CQ failure: ") + ibv_wc_status_str(w.status));
-        NodeId peer = static_cast<NodeId>((w.wr_id >> 48) & 0xff);
         uint64_t token = w.wr_id & kTokenMask;
         Tag tag = static_cast<Tag>(w.wr_id >> 56);
         Completion c{};
@@ -710,7 +808,7 @@ void Transport::poll_on_cq(std::vector<Completion>& result, int batch,
         std::array<bool, 256> seen{};
         std::array<uint32_t, 64> slots;
         for (const auto& c : result) {
-            if (c.kind != CompletionKind::Receive || seen[c.peer]) continue;
+            if (c.kind != CompletionKind::Receive || seen[c.peer] || x.conn(c.peer).failed) continue;
             seen[c.peer] = true;
             size_t count = 0;
             for (const auto& r : result) {

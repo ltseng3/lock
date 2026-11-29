@@ -2,6 +2,7 @@
 #include "lock/bench/workload.h"
 #include "lock/bench/latency_samples.h"
 #include "lock/locks/backend.h"
+#include "lock/locks/handoff_deadline.h"
 #include "lock/rdma/transport.h"
 #include "lock/locks/peer_completion.h"
 #include <array>
@@ -29,6 +30,7 @@ struct ClientConfig {
     bool cas_release_guarded = false;
     bool handoff_peer_read = false;
     bool handoff_gc = false;
+    HandoffDeadline deadline;
 };
 class ClientEngine {
 public:
@@ -45,6 +47,10 @@ private:
         RequestId request = 0;
         LockId lock = 0;
         uint64_t generation = 0;
+        uint64_t deadline_ns = 0;
+        bool skipped = false;
+        bool retry_lock = false;
+        bool leader_retired = false;
         bool ordered = false;
         bool started = false;
         RequestId predecessor = 0;
@@ -95,7 +101,24 @@ private:
     size_t marker_credit_ = 0;
     uint64_t markers_posted_ = 0, markers_completed_ = 0;
     std::deque<size_t> deferred_marker_slots_;
-    bool markers_drained() const { return markers_posted_ == markers_completed_; }
+    struct ReplicaMarkers {
+        std::deque<std::pair<uint64_t, RequestId>> pending;
+        uint64_t posted = 0, completed = 0;
+        bool unavailable = false;
+    };
+    std::vector<ReplicaMarkers> replica_markers_;
+    std::array<size_t, 256> handoffs_pending_{};
+    static constexpr WorkId kHandoffSend = kMarkerTokenBase - 1;
+    NodeId replacement_ = 0;
+    uint64_t recovery_prefix_ = 0;
+    NodeId leader() const { return replacement_ ? replacement_ : cfg_.replicas.front(); }
+    bool markers_drained() const;
+    bool marker_backpressure() const;
+    void post_replica_markers();
+    bool handle_fixed_control(const rdma::Completion& event);
+    void abandon_waiter(size_t slot);
+    void send_to_leader(const Message& message, size_t lane = 0);
+    size_t skipped_ = 0, abandoned_ = 0, fallback_ = 0, completed_after_promotion_ = 0;
     uint64_t handoffs_sent_ = 0;
     uint64_t handoffs_received_ = 0;
     uint64_t late_next_ = 0;
@@ -109,7 +132,7 @@ private:
     uint64_t read_attempts_ = 0, local_probes_ = 0;
     uint64_t read_misses_ = 0, read_skipped_ = 0;
     uint64_t redundant_handoffs_ = 0;
-    bool stop_sent_ = false;
+    NodeId stop_sent_ = 0;
     bool server_stopped_ = false;
     uint64_t next_sequence_ = 1;
     uint64_t next_work_ = 1;

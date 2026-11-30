@@ -106,12 +106,21 @@ cmake --build build -j
 python3 -m unittest discover -s tests/python
 ```
 
-CloudLab runs require InfiniBand and the libibverbs development package.
-Run commands on the controller named in the topology file:
+CloudLab runs require active InfiniBand. On Ubuntu or Debian, the runner
+checks dependencies on every node before deployment and installs missing
+packages with `apt-get`. That includes rsync, Python 3, CMake, a toolchain
+with the required C++20 features, and the InfiniBand verbs libraries.
+Installation needs package repository access and either root or
+noninteractive sudo. Run from the controller named in the topology file
+with Python 3.8 or later and SSH access to the other nodes.
 
 ```bash
 python3 -u experiments/run.py --topology experiments/topologies/apt8.json --smoke
 ```
+
+The recovery and resource campaigns also install Matplotlib and NumPy on
+the controller if needed. Run setup on newly allocated nodes even when
+they reuse the previous topology IPs.
 
 A targeted follower-crash sweep runs three workloads with three repetitions
 each, after one deploy, build, and smoke test. With completion traces on, the
@@ -120,7 +129,6 @@ window after the injected SIGKILL. The runner preserves the per-client counts
 and logs even if the check fails.
 
 ```bash
-python3 -c 'import matplotlib' || python3 -m pip install --user matplotlib
 python3 -u experiments/handoff_bottlenecks.py --campaign recovery \
     --recovery-scenario follower --topology experiments/topologies/apt8.json
 ```
@@ -146,7 +154,6 @@ python3 experiments/plot_recovery.py --output plots results/RUN_DIRECTORY
 On the CloudLab controller, run a short check before collecting the full resource sweep.
 
 ```bash
-python3 -c 'import matplotlib' || python3 -m pip install --user matplotlib
 python3 -u experiments/handoff_bottlenecks.py --campaign resources \
     --resource-quick --repetitions 1 --topology experiments/topologies/apt8.json
 ```

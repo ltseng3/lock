@@ -17,18 +17,23 @@ The default layout has replica nodes 1–3 and client nodes 4–8. For the optio
 
     python3 experiments/run.py --topology experiments/topologies/apt8_five.json --suite experiments/suites/five_small.json
 
-Install CMake, a C++20 compiler, libibverbs-dev and rsync on all eight nodes, and ensure SSH connectivity from node 4 to the **other seven** hosts. The InfiniBand port must be active and memory-registration limits must support the configured MR sizes (512 MiB by default on servers). Raw logs and a run manifest are saved under `results/`.
+Start on node 4 with Python 3.8 or later and SSH access to the other seven
+hosts. The runner checks dependencies before rsync and installs missing
+packages from the Ubuntu or Debian repositories using root or noninteractive
+sudo. The recovery and resource campaigns also check Matplotlib and NumPy on
+the controller. The InfiniBand port must be active, and memory-registration
+limits must support the configured MR sizes (512 MiB by default on servers).
+Raw logs and a run manifest are saved under `results/`.
 
 See docs/validation.md for the correctness boundary. Automated CI cannot verify CloudLab hardware behavior.
 
 ## Ubuntu 20.04 / CMake 3.16.3
 
-CMake 3.16.3 is supported; no CMake upgrade is required. A C++20-capable
-compiler and standard library are required (GCC 10+). If the default compiler
-is GCC 9, install `g++-10` on each node and configure a fresh build directory
-using `CXX=g++-10 cmake -S . -B build -DLOCK_WITH_RDMA=ON`. The experiment runner automatically prefers `g++-10` when installed. Do not reuse
-a build directory configured with a different compiler. The legacy CTest
-invocation is `(cd build && ctest --output-on-failure)`.
+CMake 3.16.3 is supported. A C++20-capable compiler and standard library
+are required. The runner checks the available compiler, prefers a working
+`g++-10` when present, and tries versioned packages from apt when the
+default compiler is too old. The legacy CTest invocation is
+`(cd build && ctest --output-on-failure)`.
 
 ## Smoke startup diagnostics and RDMA memory registration
 

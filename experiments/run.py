@@ -21,6 +21,7 @@ from recovery_control import ClientCrashControl, FollowerCrashControl, RecoveryC
 from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+BOOTSTRAP = ROOT / "experiments/bootstrap_cloudlab.sh"
 RESOURCE_MODES = ("off", "poll", "profile")
 
 def sha() -> str:
@@ -269,6 +270,30 @@ def kill_node(remote: Remote, node, folder: str) -> None:
               f"pid=$(cat {shlex.quote(folder + '/pid')}); "
               f"kill \"$pid\" 2>/dev/null || true; fi")
     remote.command(node, script, check=False)
+
+
+def bootstrap_node(remote: Remote, node, script: str, build: bool) -> str:
+    mode = "--build" if build else "--runtime"
+    if remote.dry_run:
+        print(f"DRY RUN: check dependencies on node {node.id} ({mode})", flush=True)
+        return "/usr/bin/c++"
+    output = remote.command(node, shlex.join(["bash", "-c", script, "cloudlab-bootstrap", mode]),
+                            timeout=900, operation="dependency setup")
+    if not build:
+        return ""
+    compiler = next((line[4:] for line in output.splitlines() if line.startswith("CXX=")), "")
+    if not compiler.startswith("/"):
+        raise RuntimeError("dependency setup did not return an absolute C++ compiler path")
+    return compiler
+
+
+def build_command(remote_dir: str, compiler: str) -> str:
+    return (f"cd {shlex.quote(remote_dir)} && "
+            + shlex.join(["cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release",
+                          "-DLOCK_WITH_RDMA=ON", f"-DCMAKE_CXX_COMPILER={compiler}"])
+            + " && cmake --build build -j 4"
+            + " && (test -x build/lock_server && test -x build/lock_client && test -x build/lock_rdma_smoke"
+            + " || { echo 'RDMA targets missing. Check CMake output and libibverbs.' >&2; exit 1; })")
 
 
 def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
@@ -635,23 +660,20 @@ def main() -> int:
     def setup(phase, node, action):
         location = "local" if node.id == topo.controller_node_id else node.ssh_host
         print(f"{phase} node={node.id} host={location} started", flush=True)
-        action(node)
+        result = action(node)
         print(f"{phase} node={node.id} host={location} done", flush=True)
+        return result
 
+    if not (args.skip_deploy and args.skip_build):
+        script = BOOTSTRAP.read_text()
+        compilers = remote.parallel(topo.nodes, lambda n: setup(
+            "DEPENDENCIES", n, lambda node: bootstrap_node(remote, node, script, not args.skip_build)))
     if not args.skip_deploy:
         remote.parallel(topo.nodes, lambda n: setup(
             "DEPLOY", n, lambda node: remote.deploy(node, ROOT, remote_dir)))
     if not args.skip_build:
-        def build(node):
-            cmd = (f"cd {shlex.quote(remote_dir)} && "
-                   f"CXX=$(command -v g++-10 || command -v c++) "
-                   f"cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLOCK_WITH_RDMA=ON "
-                   f"&& cmake --build build -j 4")
-            if args.smoke:
-                cmd += (" && (test -x build/lock_rdma_smoke || "
-                        "{ echo 'lock_rdma_smoke missing. Check the libibverbs development package.' >&2; exit 1; })")
-            remote.command(node, cmd, timeout=900, operation="CMake build")
-        remote.parallel(topo.nodes, lambda n: setup("BUILD", n, build))
+        remote.parallel(topo.nodes, lambda n: setup("BUILD", n, lambda node: remote.command(
+            node, build_command(remote_dir, compilers[node.id]), timeout=900, operation="CMake build")))
     all_cases = [{}] if args.smoke else list(cases(suite))
     if args.only_backend and not args.smoke:
         all_cases = [c for c in all_cases if c["backend"] == args.only_backend]

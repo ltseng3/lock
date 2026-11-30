@@ -1,6 +1,7 @@
 """Export and plot steady-state resource use and paired diagnostics overhead."""
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -242,3 +243,18 @@ def render(runs, output: Path) -> bool:
     write_csv(output / "resource-errors.csv", errors, COMMON + ("trial", "node", "role", "error"))
     plot(trials, resources, pairs, errors, output)
     return bool(trials) and not errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs", nargs="+", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if render(args.runs, args.output):
+        return 0
+    print("RESOURCE_INCOMPLETE see plots/resource-errors.csv", flush=True)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

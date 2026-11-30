@@ -13,7 +13,7 @@ import tarfile
 import uuid
 
 from cluster import Topology
-from run import ROOT
+from run import BOOTSTRAP, ROOT
 
 
 def suites(repetitions: int):
@@ -145,6 +145,17 @@ def run_one(argv: list[str], log: Path, runs: set[Path]) -> bool:
         return proc.wait() == 0
 
 
+def setup_plotting() -> str:
+    result = subprocess.run(["bash", str(BOOTSTRAP), "--plots", sys.executable], cwd=ROOT,
+                            capture_output=True, text=True, timeout=900)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout).strip() or "plot dependencies unavailable")
+    python = next((line[7:] for line in result.stdout.splitlines() if line.startswith("PYTHON=")), "")
+    if not Path(python).is_absolute():
+        raise RuntimeError("plot dependency setup did not return a Python interpreter")
+    return python
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, default=ROOT / "experiments/topologies/apt8.json")
@@ -185,11 +196,6 @@ def main() -> int:
         topo = Topology.load(args.topology)
         if len(topo.replicas) != 3 or len(topo.clients) != 5:
             parser.error(f"the {args.campaign} campaign requires three replicas and five clients")
-        if not args.dry_run:
-            try:
-                import matplotlib
-            except ImportError:
-                parser.error("install matplotlib for plots: python3 -m pip install --user matplotlib")
         if args.campaign == "resources":
             interval = 1000 if args.resource_poll_ms is None else args.resource_poll_ms
             if not 250 <= interval <= 2000 or (args.resource_cpu is not None and args.resource_cpu < 0):
@@ -209,7 +215,18 @@ def main() -> int:
     bundle = output.with_suffix(".tar.gz")
     runs = set()
     failed = []
+    plot_python = None
     try:
+        if args.campaign in ("recovery", "resources") and not args.dry_run:
+            try:
+                print("DEPENDENCIES controller plots started", flush=True)
+                plot_python = setup_plotting()
+                print("DEPENDENCIES controller plots done", flush=True)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                failed.append("plot-dependencies")
+                (output / "plot-error.txt").write_text(str(error) + "\n")
+                print(f"SETUP_FAILED controller plot dependencies: {error}", file=sys.stderr, flush=True)
+                return 1
         if not args.skip_setup and not run_one([*command, "--smoke"], output / "smoke.log", runs):
             failed.append("smoke")
             return 1
@@ -223,16 +240,18 @@ def main() -> int:
             if not run_one(argv, output / f"{name}.log", runs):
                 failed.append(name)
     finally:
-        if args.campaign in ("recovery", "resources") and not args.dry_run and runs:
+        if plot_python and runs:
             try:
-                if args.campaign == "recovery":
-                    from plot_recovery import render
-                    render(runs, output / "plots")
+                name = "plot_recovery.py" if args.campaign == "recovery" else "plot_resources.py"
+                subprocess.run([plot_python, f"experiments/{name}", "--output", str(output / "plots"),
+                                *map(str, sorted(runs))], cwd=ROOT, check=True)
+            except subprocess.CalledProcessError as error:
+                if args.campaign == "resources" and error.returncode == 2:
+                    failed.append("resource-collection")
                 else:
-                    from plot_resources import render
-                    if not render(runs, output / "plots"):
-                        failed.append("resource-collection")
-                        print("RESOURCE_INCOMPLETE see plots/resource-errors.csv", flush=True)
+                    failed.append("plots")
+                    (output / "plot-error.txt").write_text(str(error) + "\n")
+                    print(f"PLOT_FAILED {error}", file=sys.stderr, flush=True)
             except Exception as error:
                 failed.append("plots")
                 (output / "plot-error.txt").write_text(str(error) + "\n")

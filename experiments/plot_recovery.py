@@ -161,11 +161,11 @@ def plot_traces(trials, output):
                 ax.grid(axis="y", alpha=.18)
                 ax.set_ylim(bottom=0)
         fig.suptitle(f"{workload} recovery throughput", fontsize=15)
-        fig.supxlabel("Time from first SIGKILL (ms, approximately aligned across hosts)")
-        fig.supylabel("Goodput per surviving client (kops/s, 10 ms bins)")
+        fig.text(.5, .013, "Time from first SIGKILL (ms, approximately aligned across hosts)", ha="center")
+        fig.text(.013, .5, "Goodput per surviving client (kops/s, 10 ms bins)", va="center", rotation=90)
         fig.text(.5, .925, "Median-goodput trial per panel · dashed line = no-fault baseline",
                  ha="center", fontsize=9, color="#475569")
-        fig.tight_layout(rect=(.02, .02, 1, .91))
+        fig.tight_layout(rect=(.033, .034, 1, .91))
         save(fig, output / f"{workload}-throughput.svg")
 
 

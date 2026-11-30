@@ -165,11 +165,13 @@ class Remote:
             return
         self._run(cmd, "collect log with scp", timeout=60)
 
-    def parallel(self, nodes: tuple[Node, ...], fn) -> None:
+    def parallel(self, nodes: tuple[Node, ...], fn) -> dict:
+        results = {}
         with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
             futures = {pool.submit(fn, n): n for n in nodes}
             for future, node in futures.items():
                 try:
-                    future.result()
+                    results[node.id] = future.result()
                 except Exception as exc:
                     raise RuntimeError(f"node {node.id} ({node.ssh_host}): {exc}") from exc
+        return results

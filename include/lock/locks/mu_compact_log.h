@@ -45,7 +45,7 @@ private:
     std::vector<Pending> ring_;
     CompactLaneLayout layout_;
     ReplicationProgress progress_;
-    size_t lane_;
+    size_t lane_, lane_count_;
     uint64_t applied_ = 0;
     bool deadlines_;
     std::vector<bool> failed_;

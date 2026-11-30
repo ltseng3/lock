@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 import sys
@@ -8,10 +9,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
 from cluster import Topology
-from handoff_bottlenecks import resource_suites
-from plot_resources import collect_rows, measurement_window, resource_rates
+from handoff_bottlenecks import fixed_lane_suites, resource_suites
+from plot_resources import collect_rows, export_replication_batches, measurement_window, resource_rates
 from resource_poll import PORT_COUNTERS, SECOND, cpu_stat, port_directory
-from run import cases, process_command, validate_resource_modes
+from run import cases, process_command, validate_fixed_handoff, validate_resource_modes
 
 
 def sample_at(at, words, ticks):
@@ -46,6 +47,17 @@ class TestResourcePolling(unittest.TestCase):
             self.assertEqual("--profile-leader=1" in command, case["resource_mode"] == "profile")
         with self.assertRaisesRegex(ValueError, "no other diagnostics"):
             validate_resource_modes(dict(suite, profile_leader=True))
+
+    def test_fixed_lane_matrix_matches_total_load_and_per_lane_load(self):
+        topo = Topology.load(ROOT / "experiments/topologies/apt8.json")
+        for lane_count, (_, suite) in zip((1, 2, 4), fixed_lane_suites(1, 1000, None)):
+            self.assertEqual(suite["mu_lanes"], lane_count)
+            self.assertEqual(suite["outstanding"], sorted({16, 16 * lane_count}))
+            validate_resource_modes(suite)
+            validate_fixed_handoff(topo, suite)
+            case = next(cases(suite))
+            self.assertIn(f"--mu-lanes={lane_count}", process_command(topo, topo.by_id(5), suite, case))
+            self.assertIn("--memory-mib=1024", process_command(topo, topo.by_id(1), suite, case))
 
     def test_proc_stat_handles_parentheses_in_name(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -103,6 +115,9 @@ class TestResourcePolling(unittest.TestCase):
                                 client_results=[dict(node=4, completed=490,
                                                      measurement_start_unix_ns=10 * SECOND,
                                                      measurement_seconds=5)])
+                if mode == "profile":
+                    manifest["leader_profile"] = [
+                        "HANDOFF_PROFILE lane=1 seconds=1.0 commits=14 published_entries=16 replication_batches=2"]
                 (folder / "manifest.json").write_text(json.dumps(manifest))
                 if mode == "poll":
                     (folder / "resource-1.json").write_text(json.dumps(resource_record()))
@@ -117,3 +132,8 @@ class TestResourcePolling(unittest.TestCase):
             self.assertEqual(pairs[0]["mode_order"], 1)
             self.assertEqual(pairs[0]["goodput_delta_pct"], -2)
             self.assertEqual(pairs[0]["p99_delta_pct"], 10)
+            export_replication_batches([run], run)
+            with (run / "replication-batches.csv").open() as stream:
+                [batch] = csv.DictReader(stream)
+            self.assertEqual(batch["lane"], "1")
+            self.assertEqual(float(batch["entries_per_publication"]), 8)

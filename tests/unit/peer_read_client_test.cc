@@ -384,6 +384,30 @@ struct ClientEngineTestAccess {
         require(writes() == old_writes && e.skipped_ == 1 && e.ops_[0].retry_lock);
     }
 
+    static void test_multilane_promotion_waits_for_all_boundaries() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.mu_lanes = 2; cfg.lock_count = 2; cfg.critical_section_ops = 0;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        ClientEngine e(net, cfg);
+        auto lane1 = message(Kind::RecoveryReady, 2);
+        lane1.lane = 1;
+        lane1.position = 102;
+        auto lane0 = message(Kind::RecoveryReady, 2);
+        lane0.position = 6;
+        e.handle(receive(lane1));
+        e.handle(receive(lane1));
+        require(e.leader() == 1);
+        e.handle(receive(lane0));
+        require(e.leader() == 2 && e.recovery_prefix_[0] == 6 && e.recovery_prefix_[1] == 102);
+        lane1.position = 101;
+        bool rejected = false;
+        try { e.handle(receive(lane1)); } catch (const std::runtime_error&) { rejected = true; }
+        require(rejected);
+    }
+
     static void test_promotion_drops_old_marker_destination() {
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);
@@ -501,6 +525,7 @@ struct ClientEngineTestAccess {
         test_retirement_gc();
         test_fixed_deadline_handoff();
         test_promotion_drops_old_marker_destination();
+        test_multilane_promotion_waits_for_all_boundaries();
         test_marker_batch_fifo();
         test_stalled_follower_markers_do_not_block_leader();
         test_inline_marker_backpressure();

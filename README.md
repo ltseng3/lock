@@ -18,7 +18,7 @@ Mu and Handoff use a compact, append-only replicated log. In the ordinary
 multi-lane configuration, each key maps to one lane. A lane owns its log
 range, replication queues, and lock state. Independent keys can use different
 lanes while all operations on a given key share one order. Handoff also has
-a fixed-deadline mode with three replicas and one lane.
+a fixed-deadline mode with three replicas and independent replication lanes.
 
 ## Fixed-deadline Handoff
 
@@ -56,18 +56,17 @@ key have resolved. The push policy gives a direct handoff a short grace period.
   leader resolves the crashed client's missing markers by deadline and can
   grant the next eligible request.
 - **Follower stall or crash.** An RDMA failure can remove a follower from
-  publication. The leader can also close a follower's queue pair after its
-  batch credits stay full for 50 ms without completion progress, provided
-  the other live follower has already published the whole posted prefix.
-  New commits still require the leader and a live follower. The leader
-  leaves an isolated follower out for the rest of its tenure. It stops
-  service if it loses the majority.
+  publication. A lane can also fence its queue pair to a stalled follower
+  after its batch credits stay full for 50 ms without progress and the other
+  live follower has published the full posted prefix on that lane. New commits
+  still require the leader and a live follower. A lane does not reuse a fenced
+  queue pair during that tenure. The leader stops service on quorum loss.
 - **Leader crash.** The controller confirms the old process has exited and
   signals the two survivors. They close its replication queue pairs. The
-  replacement repairs the shorter published prefix, merges exact-ID
-  release markers, and resolves missing markers by deadline. It enters
-  service only after the whole old prefix has resolved, then sends
-  `RecoveryReady` so clients switch leaders.
+  replacement repairs each lane's published prefix, merges exact-ID release
+  markers, and resolves missing markers by deadline. It opens service after
+  all old lanes have resolved. Clients switch after receiving a
+  `RecoveryReady` boundary for every lane.
 
 This mode assumes crash-stop processes, one leader promotion, a shared
 physical clock epoch, a known clock-error bound, and ordered, CPU-visible
@@ -138,6 +137,25 @@ controls, client and leader crashes, combined failures, and parameter
 sweeps. Use `--campaign peak` for the Mu and Handoff throughput matrix or
 `--campaign bottlenecks` to compare batching and replication settings.
 `--repetitions 1` gives a shorter run for any campaign.
+
+### Fixed-deadline lane scaling
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign fixed-lanes \
+    --repetitions 1 --topology experiments/topologies/apt8.json
+python3 -u experiments/handoff_bottlenecks.py --campaign recovery \
+    --recovery-lanes 4 --recovery-scenario leader --repetitions 1 \
+    --skip-setup --topology experiments/topologies/apt8.json
+```
+
+The scaling sweep uses one, two, and four lanes. It holds total outstanding
+requests at 320 in one series and raises them to 320, 640, and 1,280 in the
+other on the five-client topology. The same clients offer more concurrent
+work in the second series. Keys are assigned to lanes, so Zipf traffic can
+still concentrate on one lane. `replication-batches.csv` reports entries per
+publication from the profiled runs. The sweep uses a 1 GiB memory region per
+replica to leave room for the append-only log. For a follower-crash check,
+run the same recovery command with `--recovery-scenario follower`.
 
 The final `UPLOAD` line gives the archive path. Recovery archives contain
 plots, a trial CSV, manifests, and node and supervisor logs. Throughput plots

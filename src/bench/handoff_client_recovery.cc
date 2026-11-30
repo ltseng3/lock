@@ -46,13 +46,13 @@ void ClientEngine::post_replica_markers() {
             try {
                 if (count == 1) {
                     const auto [slot, request] = p.pending.front();
-                    net_.write_inline(peer, request, handoff_marker_offset(bytes, slot, true),
+                    net_.write_inline(peer, request, handoff_marker_offset(bytes, slot, true, cfg_.mu_lanes),
                                       kMarkerTokenBase + end);
                 } else {
                     std::array<rdma::InlineWordWrite, rdma::kMaxInlineWordBatch> writes;
                     for (size_t j = 0; j < count; ++j) {
                         const auto [slot, request] = p.pending[j];
-                        writes[j] = {handoff_marker_offset(bytes, slot, true), request};
+                        writes[j] = {handoff_marker_offset(bytes, slot, true, cfg_.mu_lanes), request};
                     }
                     net_.write_inline_word_batch(peer, {writes.data(), count}, kMarkerTokenBase + end);
                 }
@@ -126,11 +126,18 @@ bool ClientEngine::handle_fixed_control(const rdma::Completion& event) {
     if (event.kind != rdma::CompletionKind::Receive) return false;
     if (event.message.sender != peer) throw std::runtime_error("message sender mismatch");
     if (message_kind(event.message) == Kind::RecoveryReady) {
-        if (peer != cfg_.replicas[1] || event.lane)
-            throw std::runtime_error("invalid recovery ready sender");
-        if (replacement_) return true;
+        const size_t lane = event.message.lane;
+        if (peer != cfg_.replicas[1] || event.lane || lane >= cfg_.mu_lanes)
+            throw std::runtime_error("invalid recovery ready sender or lane");
+        if (recovery_ready_[lane]) {
+            if (recovery_prefix_[lane] != event.message.position)
+                throw std::runtime_error("inconsistent recovered lane boundary");
+            return true;
+        }
+        recovery_ready_[lane] = true;
+        recovery_prefix_[lane] = event.message.position;
+        if (++recovery_lanes_ready_ != cfg_.mu_lanes) return true;
         replacement_ = peer;
-        recovery_prefix_ = event.message.position;
         // Takeover has fenced the original leader. Its inline marker WRs
         // no longer consume client credits, even if their CQEs never arrive.
         replica_markers_.front().disable();

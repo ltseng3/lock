@@ -120,7 +120,9 @@ private:
     std::array<size_t, 256> handoffs_pending_{};
     static constexpr WorkId kHandoffSend = kMarkerTokenBase - 1;
     NodeId replacement_ = 0;
-    uint64_t recovery_prefix_ = 0;
+    std::array<uint64_t, 8> recovery_prefix_{};
+    std::array<bool, 8> recovery_ready_{};
+    size_t recovery_lanes_ready_ = 0;
     NodeId leader() const { return replacement_ ? replacement_ : cfg_.replicas.front(); }
     bool markers_drained() const;
     bool marker_backpressure() const;
@@ -151,6 +153,7 @@ private:
     uint64_t redundant_handoffs_ = 0;
     NodeId stop_sent_ = 0;
     bool server_stopped_ = false;
+    std::array<uint64_t, 8> completed_per_lane_after_promotion_{};
     uint64_t next_sequence_ = 1;
     uint64_t next_work_ = 1;
     Clock::time_point measurement_begin_{}, measurement_end_{};

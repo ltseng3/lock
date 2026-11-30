@@ -93,12 +93,15 @@ public:
                     WorkId end, size_t lane);
     // A signaled, eight-byte peer READ into registered, aligned storage.
     bool peer_failed(NodeId peer) const;
-    // Called at takeover after the controller has reaped the old leader.
+    bool replication_peer_failed(NodeId peer, size_t lane) const;
+    // Owned by the worker for this lane. Quarantine stops posts and credit reuse.
+    void quarantine_replication_lane(NodeId peer, size_t lane);
+    // At takeover, before starting any workers, close all of the old leader's QPs.
     void fence_peer(NodeId peer);
     void read_range(NodeId peer, void* result, size_t bytes,
                     size_t remote_offset, WorkId work_id);
     void write_published_words(NodeId peer, std::span<const uint64_t> words,
-                               size_t offset, size_t frontier_offset, WorkId end);
+                               size_t offset, size_t frontier_offset, WorkId end, size_t lane = 0);
     void read_word(NodeId peer, uint64_t* result, size_t remote_offset,
                    WorkId work_id);
     void compare_swap(NodeId peer, uint64_t* result, size_t remote_offset,

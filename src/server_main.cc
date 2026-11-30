@@ -72,8 +72,8 @@ int main(int argc, char** argv) {
         const bool leader = cfg.self == replicas.front();
         if (fixed) {
             if (backend != lock::Backend::Handoff || replicas.size() != 3 ||
-                mu_lanes != 1 || gc || handoff_inflight_window > 256)
-                throw std::invalid_argument("fixed-deadline Handoff requires three replicas, one lane, no GC and an inflight window <= 256");
+                gc || handoff_inflight_window > 256)
+                throw std::invalid_argument("fixed-deadline Handoff requires three replicas, no GC and an inflight window <= 256");
             cfg.recover_disconnects = true;
             if (!leader) lock::install_handoff_promotion_trigger();
         }
@@ -90,10 +90,10 @@ int main(int argc, char** argv) {
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;
         if (backend == lock::Backend::Mu || backend == lock::Backend::Handoff) {
-            uint64_t recovered = 0;
+            std::vector<uint64_t> recovered;
             if (fixed && !leader)
                 recovered = lock::recover_handoff(net, replicas, deadline, lock_count,
-                                                  opt.number("watchdog-seconds", 90));
+                                                  opt.number("watchdog-seconds", 90), mu_lanes);
             if (leader || fixed) {
                 if (backend == lock::Backend::Mu)
                     lock::run_mu_leader(net, cfg.self, replicas, clients,

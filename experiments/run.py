@@ -99,10 +99,10 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
             raise ValueError("marker batching requires fixed Handoff")
         return
     if (not isinstance(config, dict) or suite["backends"] != ["handoff"] or
-            len(topo.replicas) != 3 or suite.get("mu_lanes", 1) != 1 or
+            len(topo.replicas) != 3 or
             suite.get("handoff_inflight_window", 512) > 256 or
             suite.get("handoff_gc", False) or suite.get("handoff_peer_read", False)):
-        raise ValueError("fixed Handoff requires three replicas, one lane, at most 256 inflight, no GC or peer READ")
+        raise ValueError("fixed Handoff requires three replicas, at most 256 inflight, no GC or peer READ")
     for key in ("lease_us", "clock_error_us", "work_bound_us"):
         if type(config.get(key)) is not int or config[key] < 0:
             raise ValueError(f"fixed_handoff.{key} must be a nonnegative integer")
@@ -143,6 +143,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
         if "latency_sample_capacity" in suite:
             common.append(arg("latency-sample-capacity", suite["latency_sample_capacity"]))
+    if node.role == "replica" and "server_memory_mib" in suite:
+        common.append(arg("memory-mib", suite["server_memory_mib"]))
     if node.role == "replica" and leader_profile_enabled(suite, case):
         common.append(arg("profile-leader", 1))
     if node.role == "replica" and case["backend"] in ("mu", "handoff"):
@@ -186,16 +188,17 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     return ["./build/lock_server" if node.role == "replica" else "./build/lock_client",
             *common]
 
-def rdma_memlock_kib(node, smoke: bool = False) -> int:
-    return 128 * 1024 if smoke or node.role == "client" else 512 * 1024
+def rdma_memlock_kib(node, smoke: bool = False, server_memory_mib: int = 512) -> int:
+    return (128 if smoke or node.role == "client" else server_memory_mib) * 1024
 
 
 def start_node(remote: Remote, node, remote_dir: str,
-               run_name: str, argv: list[str], smoke: bool = False) -> None:
+               run_name: str, argv: list[str], smoke: bool = False,
+               server_memory_mib: int = 512) -> None:
     folder = f"{remote_dir}/runs/{run_name}"
     cmd = shlex.join(argv)
     launch_process(remote, node, remote_dir, folder, cmd, "node.log", "pid",
-                   memlock_kib=rdma_memlock_kib(node, smoke))
+                   memlock_kib=rdma_memlock_kib(node, smoke, server_memory_mib))
 
 
 def launch_process(remote, node, remote_dir, folder, cmd, log, pid, *, memlock_kib=None):
@@ -306,6 +309,7 @@ def build_command(remote_dir: str, compiler: str) -> str:
 
 def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
+    server_mib = suite.get("server_memory_mib", 512)
     leader_delay = fixed.get("leader_crash_ms")
     client_delay = fixed.get("client_crash_ms")
     follower_delay = fixed.get("follower_crash_ms")
@@ -314,7 +318,7 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
             remote.parallel(topo.nodes, lambda node: start_resource_poll(
                 remote, topo, node, remote_dir, folder, suite))
         remote.parallel(topo.nodes, lambda node: start_node(
-            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke), smoke))
+            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke), smoke, server_mib))
         wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
                  min(120, suite.get("watchdog_seconds", 90)))
         return {}
@@ -338,9 +342,9 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
             if control:
                 cmd = shlex.join(control.agent_command(node.id, folder, argv))
                 launch_process(remote, node, remote_dir, folder, cmd, "control.log", "launcher.pid",
-                               memlock_kib=rdma_memlock_kib(node))
+                               memlock_kib=rdma_memlock_kib(node, server_memory_mib=server_mib))
             else:
-                start_node(remote, node, remote_dir, name, argv)
+                start_node(remote, node, remote_dir, name, argv, server_memory_mib=server_mib)
 
         remote.parallel(topo.nodes, launch)
         for control in (leader, client, follower):
@@ -393,7 +397,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
             if case.get("resource_mode") == "poll":
                 start_resource_poll(remote, topo, node, remote_dir, folder, suite)
             start_node(remote, node, remote_dir, name,
-                       process_command(topo, node, suite, case, smoke), smoke)
+                       process_command(topo, node, suite, case, smoke), smoke, suite.get("server_memory_mib", 512))
         manifest["dry_run"] = True
         (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         return manifest
@@ -468,15 +472,28 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                             sum(bins) != record["completed"]):
                         raise ValueError(f"invalid recovery trace from node {node_id}")
                 results.append(record)
+            manifest["client_results"] = results
             if "leader" in injection:
                 completed = sum(r.get("completed_after_promotion", 0) for r in results)
                 if not completed:
                     raise ValueError("no useful work completed after promotion")
                 manifest["recovery"]["completed_after_promotion"] = completed
+                lanes = suite.get("mu_lanes", 1)
+                if lanes > 1:
+                    prefixes = manifest["recovery"]["recovered_per_lane"]
+                    if len(prefixes) != lanes or sum(prefixes) != manifest["recovery"]["recovered"]:
+                        raise ValueError("inconsistent recovered lane prefixes")
+                    rows = [r["completed_per_lane_after_promotion"] for r in results]
+                    if any(len(row) != lanes or sum(row) != r["completed_after_promotion"]
+                           for row, r in zip(rows, results)):
+                        raise ValueError("wrong number of client recovery lane counters")
+                    by_lane = [sum(counts) for counts in zip(*rows)]
+                    manifest["recovery"]["completed_per_lane_after_promotion"] = by_lane
+                    if not all(by_lane[:min(lanes, case["locks"])]):
+                        raise ValueError("no useful work after promotion on at least one active lane")
                 gaps = [r["promotion_gap_ns"] for r in results if r.get("promotion_gap_ns")]
                 if gaps:
                     manifest["recovery"]["max_client_promotion_gap_ns"] = max(gaps)
-            manifest["client_results"] = results
             if leader_profile_enabled(suite, case) and case["backend"] in ("mu", "handoff"):
                 prefix = ("LEADER_PROFILE " if case["backend"] == "mu"
                           else "HANDOFF_PROFILE ")
@@ -642,6 +659,9 @@ def main() -> int:
         raise ValueError("suite replica count does not match topology")
     if not 1 <= suite.get("mu_lanes", 1) <= 8:
         raise ValueError("mu_lanes must be 1..8")
+    memory_mib = suite.get("server_memory_mib", 512)
+    if type(memory_mib) is not int or memory_mib < 65:
+        raise ValueError("server_memory_mib must be an integer >= 65")
     if not args.smoke:
         validate_fixed_handoff(topo, suite)
         validate_resource_modes(suite)

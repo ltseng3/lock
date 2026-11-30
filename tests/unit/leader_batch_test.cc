@@ -24,7 +24,7 @@ struct Send {
 };
 std::vector<Write> writes;
 std::vector<Send> sends;
-std::vector<NodeId> fenced;
+std::vector<std::pair<NodeId, size_t>> quarantined;
 void require(bool condition) {
     if (!condition) throw std::runtime_error("leader batch regression failed");
 }
@@ -53,7 +53,7 @@ void* Transport::at(size_t offset, size_t length) {
     return reinterpret_cast<char*>(impl_->words.data()) + offset;
 }
 bool Transport::peer_failed(NodeId) const { return false; }
-void Transport::fence_peer(NodeId peer) { fenced.push_back(peer); }
+void Transport::quarantine_replication_lane(NodeId peer, size_t lane) { quarantined.emplace_back(peer, lane); }
 size_t Transport::memory_bytes() const { return impl_->cfg.memory_bytes; }
 size_t Transport::remote_memory_bytes(NodeId) const { return memory_bytes(); }
 NodeId Transport::self() const { return impl_->cfg.self; }
@@ -62,9 +62,9 @@ void Transport::write_inline_words(NodeId peer, std::span<const uint64_t> words,
     writes.push_back({peer, {words.begin(), words.end()}, offset, end, lane});
 }
 void Transport::write_published_words(NodeId peer, std::span<const uint64_t> words,
-                                     size_t offset, size_t frontier, WorkId end) {
-    writes.push_back({peer, {words.begin(), words.end()}, offset, end, 0});
-    writes.push_back({peer, {end}, frontier, end, 0});
+                                     size_t offset, size_t frontier, WorkId end, size_t lane) {
+    writes.push_back({peer, {words.begin(), words.end()}, offset, end, lane});
+    writes.push_back({peer, {end}, frontier, end, lane});
 }
 void Transport::send_batch(NodeId peer, std::span<const Message> messages,
                            WorkId end, size_t lane) {
@@ -186,8 +186,33 @@ void test_fixed_deadline_log(rdma::Transport& net) {
     require(deadline.can_post());
 }
 
+void test_fixed_lane_publication() {
+    rdma::Config cfg;
+    cfg.self = 1;
+    cfg.memory_bytes = rdma::kLogOffset + kHandoffScratchReserve + 4096;
+    rdma::Transport net(cfg);
+    writes.clear();
+    const size_t lanes = 2;
+    const auto capacity = handoff_log_capacity(net.memory_bytes(), true, lanes);
+    const CompactLaneLayout layout(capacity, 1, lanes);
+    MuCompactLog log(net, {1, 2, 3}, 8, capacity, 1, lanes, true, 3);
+    auto item = acquire(1, 1);
+    item.deadline_ns = 5'000'000;
+    log.append_batch({&item, 1});
+    require(writes.size() == 4);
+    for (size_t i = 0; i < writes.size(); i += 2) {
+        require(writes[i].lane == 1 && writes[i + 1].lane == 1);
+        require(writes[i].offset ==
+                handoff_deadline_record_offset(net.memory_bytes(), layout.global_slot(3), lanes));
+        require(writes[i + 1].offset == handoff_frontier_offset(net.memory_bytes(), 1, lanes));
+        require(writes[i + 1].words == std::vector<uint64_t>{4});
+    }
+    log.on_write_complete(3, 4);
+    require(log.next_committed()->global_slot == layout.global_slot(3));
+}
+
 void test_stalled_follower_isolation(rdma::Transport& net) {
-    fenced.clear();
+    quarantined.clear();
     MuCompactLog log(net, {1, 2, 3}, 256, 512, 0, 1, true);
     auto append = [&](uint64_t index) {
         auto item = acquire(index);
@@ -216,7 +241,7 @@ void test_stalled_follower_isolation(rdma::Transport& net) {
     require(!log.isolate_stalled_follower(rearmed));
     require(!log.isolate_stalled_follower(rearmed + timeout / 2));
     require(log.isolate_stalled_follower(rearmed + timeout) == 2);
-    require(fenced == std::vector<NodeId>({2}));
+    require(quarantined == std::vector<std::pair<NodeId, size_t>>({{2, 0}}));
     require(log.available() > 0);
     const auto previous = writes.size();
     append(258);
@@ -312,6 +337,7 @@ int main() {
     test_log(net);
     test_fixed_deadline_log(net);
     test_stalled_follower_isolation(net);
+    test_fixed_lane_publication();
     test_expired_middle_request();
     test_gc_responses(net);
     test_responses(net);

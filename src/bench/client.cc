@@ -48,8 +48,8 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         throw std::invalid_argument("marker batching requires fixed-deadline Handoff and a batch size in 1..16");
     if (cfg_.deadline.enabled()) {
         if (cfg_.backend != Backend::Handoff || cfg_.replicas.size() != 3 ||
-            cfg_.mu_lanes != 1 || cfg_.handoff_gc || cfg_.handoff_peer_read)
-            throw std::invalid_argument("fixed deadlines require three replicas, one lane and push or leader-mediated Handoff");
+            cfg_.handoff_gc || cfg_.handoff_peer_read)
+            throw std::invalid_argument("fixed deadlines require three replicas and push or leader-mediated Handoff");
         replica_markers_.resize(cfg_.replicas.size());
     }
     if (cfg_.handoff_gc && cfg_.backend != Backend::Handoff)
@@ -191,10 +191,11 @@ void ClientEngine::complete(size_t slot) {
             const size_t bucket = nanos(now - measurement_begin_) / kTraceBucketNs;
             ++trace_buckets_[std::min(bucket, trace_buckets_.size() - 1)];
         }
-        if (replacement_ && op.log_slot >= recovery_prefix_) {
+        if (replacement_ && op.log_slot >= recovery_prefix_[lock_lane(op.lock, cfg_.mu_lanes)]) {
             if (!completed_after_promotion_ && last_old_completion_ != Clock::time_point{})
                 promotion_gap_ns_ = nanos(now - last_old_completion_);
             ++completed_after_promotion_;
+            ++completed_per_lane_after_promotion_[lock_lane(op.lock, cfg_.mu_lanes)];
         } else if (cfg_.deadline.enabled() && !completed_after_promotion_) {
             last_old_completion_ = now;
         }
@@ -238,7 +239,7 @@ void ClientEngine::publish_retirement(size_t slot) {
             ++skipped_;
             op.retry_lock = true;
         }
-        if (!op.leader_retired && !(replacement_ && op.log_slot < recovery_prefix_))
+        if (!op.leader_retired && !(replacement_ && op.log_slot < recovery_prefix_[lock_lane(op.lock, cfg_.mu_lanes)]))
             retired_.emplace(request, record);
         queue_replica_marker(op.log_slot, request);
         complete(slot);
@@ -744,6 +745,12 @@ void ClientEngine::print_result() {
                   << ",\"dropped\":" << p.dropped << "}";
     }
     std::cout << "]";
+    if (replacement_) {
+        std::cout << ",\"completed_per_lane_after_promotion\":[";
+        for (size_t lane = 0; lane < cfg_.mu_lanes; ++lane)
+            std::cout << (lane ? "," : "") << completed_per_lane_after_promotion_[lane];
+        std::cout << "]";
+    }
     if (!trace_buckets_.empty()) {
         std::cout << ",\"completion_trace\":{\"start_unix_ns\":" << measurement_start_unix_ns_
                   << ",\"bucket_ns\":" << kTraceBucketNs << ",\"buckets\":[";

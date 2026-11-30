@@ -1,6 +1,7 @@
 #include "lock/locks/handoff_layout.h"
 #include "lock/locks/handoff_recovery.h"
 #include "lock/locks/mu_encoding.h"
+#include "lock/locks/lane_layout.h"
 #include <csignal>
 #include <cstring>
 #include <memory>
@@ -11,6 +12,7 @@ using namespace lock;
 uint64_t* local;
 uint64_t* remote;
 NodeId fenced = 0;
+size_t lane_count = 1;
 void require(bool ok) {
     if (!ok) throw std::runtime_error("fixed Handoff takeover regression");
 }
@@ -44,7 +46,7 @@ void* Transport::allocate(size_t length, size_t) {
 void Transport::fence_peer(NodeId peer) {
     fenced = peer;
     auto seal = message(Kind::RecoverySeal, 3);
-    seal.position = remote[handoff_frontier_offset(memory_bytes()) / 8];
+    seal.position = lane_count;
     impl_->events.push_back({CompletionKind::Receive, 3, 0, 0, seal});
 }
 void Transport::poll_replication_into(std::vector<Completion>& out, int, size_t) {
@@ -93,7 +95,35 @@ int main() {
     remote[marker(1)] = c; // Wrong ID provides no cessation evidence for B.
     install_handoff_promotion_trigger();
     std::raise(SIGUSR1);
-    require(recover_handoff(net, {1, 2, 3}, {100, 1, 10}, 1, 1) == 2);
+    require(recover_handoff(net, {1, 2, 3}, {100, 1, 10}, 1, 1) == std::vector<uint64_t>{2});
     require(local[frontier] == 2 && local[marker(0)] == a && local[marker(1)] == b);
     require(remote[marker(1)] == b && local[marker(2)] == 0);
+
+    // The witness is ahead on lane zero and the replacement is ahead on lane one.
+    lane_count = 2;
+    rdma::Transport multi(cfg);
+    const auto capacity = handoff_log_capacity(multi.memory_bytes(), true, lane_count);
+    const CompactLaneLayout layout(capacity, 1, lane_count);
+    const auto lane1 = layout.global_slot(0);
+    auto put = [&](uint64_t* memory, uint64_t slot, LockId key, RequestId id) {
+        const auto offset = handoff_deadline_record_offset(multi.memory_bytes(), slot, lane_count) / 8;
+        memory[offset] = pack_mu_command(message(Kind::Acquire, request_node(id), key, id));
+        memory[offset + 1] = future;
+    };
+    auto frontier_at = [&](size_t lane) {
+        return handoff_frontier_offset(multi.memory_bytes(), lane, lane_count) / 8;
+    };
+    auto marker_at = [&](uint64_t slot) {
+        return handoff_marker_offset(multi.memory_bytes(), slot, true, lane_count) / 8;
+    };
+    put(remote, 0, 0, a);
+    put(local, lane1, 1, b);
+    remote[frontier_at(0)] = 1;
+    local[frontier_at(1)] = 1;
+    remote[marker_at(0)] = a;
+    local[marker_at(lane1)] = b;
+    require(recover_handoff(multi, {1, 2, 3}, {100, 1, 10}, 2, 1, 2) ==
+            std::vector<uint64_t>({1, 1}));
+    require(local[frontier_at(0)] == 1 && remote[frontier_at(1)] == 1);
+    require(local[marker_at(0)] == a && remote[marker_at(lane1)] == b);
 }

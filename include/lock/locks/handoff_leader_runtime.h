@@ -12,5 +12,5 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
                         size_t lane_count = 1, size_t replication_batch = 8,
                         size_t communication_batch = 64, bool gc = false,
                         HandoffDeadline deadline = {}, bool promoted = false,
-                        uint64_t recovered = 0);
+                        const std::vector<uint64_t>& recovered = {});
 } // namespace lock

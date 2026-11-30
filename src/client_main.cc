@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         cfg.recovery_trace = opt.number("handoff-recovery-trace", 0) != 0;
         if (cfg.deadline.enabled()) {
             if (cfg.backend != lock::Backend::Handoff || cfg.replicas.size() != 3 ||
-                cfg.mu_lanes != 1 || cfg.handoff_gc || cfg.handoff_peer_read)
+                cfg.handoff_gc || cfg.handoff_peer_read)
                 throw std::invalid_argument("invalid fixed-deadline Handoff client configuration");
             net_cfg.client_lane_peers = {cfg.replicas[0], cfg.replicas[1]};
             net_cfg.recover_disconnects = true;

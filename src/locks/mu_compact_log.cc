@@ -39,10 +39,10 @@ MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
       ring_(window), layout_(log_capacity(net.memory_bytes(), capacity_limit),
                             lane, lane_count),
       progress_(followers_.size(), recovered, deadlines ? kDeadlineBatchCredits :
-                ReplicationProgress::max_outstanding_batches), lane_(lane), applied_(recovered),
+                ReplicationProgress::max_outstanding_batches), lane_(lane), lane_count_(lane_count), applied_(recovered),
       deadlines_(deadlines), failed_(followers_.size(), false) {
-    if (deadlines && (lane_count != 1 || window > 256 || followers_.size() != 2))
-        throw std::invalid_argument("deadline replication requires three replicas and one lane");
+    if (deadlines && (window > 256 || followers_.size() != 2))
+        throw std::invalid_argument("deadline replication requires three replicas and a window <= 256");
     if (recovered > layout_.capacity())
         throw std::out_of_range("recovered prefix exceeds log capacity");
     if (old_leader) on_peer_failed(old_leader);
@@ -91,7 +91,8 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
             continue;
         }
         try {
-            net_.write_published_words(peer, payload, offset, handoff_frontier_offset(net_.memory_bytes()), end);
+            net_.write_published_words(peer, payload, offset,
+                handoff_frontier_offset(net_.memory_bytes(), lane_, lane_count_), end, lane_);
         } catch (const rdma::PeerUnavailable&) {
             on_peer_failed(peer);
         }
@@ -115,9 +116,9 @@ std::optional<NodeId> MuCompactLog::isolate_stalled_follower(Clock::time_point n
         if (now - stall->since < follower_stall_timeout) continue;
 
         // The other follower already has the full published prefix.
-        // The isolated QP stays closed for the rest of this leadership.
+        // Only this lane's QP is closed. Published slots remain immutable.
         const auto peer = followers_[i];
-        net_.fence_peer(peer);
+        net_.quarantine_replication_lane(peer, lane_);
         on_peer_failed(peer);
         stall.reset();
         return peer;

@@ -154,6 +154,34 @@ def collect_rows(runs):
     return trials, resources, threads, pairs, errors
 
 
+def export_replication_batches(runs, output):
+    rows = []
+    for run in sorted(runs):
+        suite = json.loads((run / "suite.json").read_text())
+        if "resource_modes" not in suite:
+            continue
+        topo = json.loads((run / "topology.json").read_text())
+        for path in sorted(run.glob("*/manifest.json")):
+            manifest = json.loads(path.read_text())
+            case = manifest["case"]
+            if not manifest["valid"] or case.get("resource_mode") != "profile":
+                continue
+            for line in manifest.get("leader_profile", []):
+                fields = dict(item.split("=", 1) for item in line.split()[1:])
+                if "published_entries" not in fields or not int(fields["replication_batches"]):
+                    continue
+                entries, batches = int(fields["published_entries"]), int(fields["replication_batches"])
+                rows.append(dict(suite=suite["name"], trial=manifest["name"], lane=int(fields["lane"]),
+                                 distribution=case["distribution"], repeat=case["repeat"],
+                                 outstanding=case["workers"] * case["outstanding"] * len(topo["clients"]),
+                                 seconds=float(fields["seconds"]), entries=entries, batches=batches,
+                                 entries_per_publication=entries / batches))
+    if rows:
+        write_csv(output / "replication-batches.csv", rows,
+                  ("suite", "trial", "lane", "distribution", "repeat", "outstanding",
+                   "seconds", "entries", "batches", "entries_per_publication"))
+
+
 def plot(trials, resources, pairs, errors, output):
     import matplotlib
     matplotlib.use("Agg")
@@ -241,6 +269,7 @@ def render(runs, output: Path) -> bool:
     write_csv(output / "thread-resources.csv", threads, COMMON + ("trial", "node", "role", "tid", "thread", "cpu_cores"))
     write_csv(output / "diagnostics-overhead.csv", pairs, COMMON + PAIRED)
     write_csv(output / "resource-errors.csv", errors, COMMON + ("trial", "node", "role", "error"))
+    export_replication_batches(runs, output)
     plot(trials, resources, pairs, errors, output)
     return bool(trials) and not errors
 

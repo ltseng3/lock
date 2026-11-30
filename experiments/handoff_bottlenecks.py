@@ -129,6 +129,18 @@ def resource_suites(repetitions: int, interval_ms: int, cpu: int | None, quick: 
         yield name, dict(suite, **settings)
 
 
+def fixed_lane_suites(repetitions: int, interval_ms: int, cpu: int | None):
+    fixed = next(suite for name, suite in peak_suites(repetitions) if name == "fixed-publication-16")
+    for lanes in (1, 2, 4):
+        # Same client processes. Compare fixed cluster load and fixed offered load per lane.
+        loads = sorted({16, 16 * lanes})
+        yield f"fixed-lanes-{lanes}", dict(
+            fixed, mu_lanes=lanes, outstanding=loads, duration_seconds=5, server_memory_mib=1024,
+            latency_sample_capacity=12_000_000,
+            resource_modes=["off", "poll", "profile"],
+            resource_poll_ms=interval_ms, resource_cpu=cpu)
+
+
 def run_one(argv: list[str], log: Path, runs: set[Path]) -> bool:
     with log.open("w", encoding="utf-8") as output, subprocess.Popen(
         argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -160,12 +172,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, default=ROOT / "experiments/topologies/apt8.json")
     parser.add_argument("--repetitions", type=int, default=3)
-    parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery", "resources"),
+    parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery", "resources", "fixed-lanes"),
                         default="bottlenecks", help="Choose the experiment sweep")
     parser.add_argument("--recovery-scenario",
                         choices=("none", "client", "follower", "leader", "client-then-leader",
                                  "leader-then-client", "overlap"),
                         help="Run only this scenario in the recovery campaign")
+    parser.add_argument("--recovery-lanes", type=int, choices=(1, 2, 4),
+                        help="Replication lanes for the recovery campaign (default 1)")
     parser.add_argument("--resource-quick", action="store_true",
                         help="Only fixed-deadline Handoff, uniform, at low and high load")
     parser.add_argument("--resource-poll-ms", type=int,
@@ -180,11 +194,13 @@ def main() -> int:
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("--repetitions must be at least one")
-    if args.recovery_scenario and args.campaign != "recovery":
-        parser.error("--recovery-scenario requires --campaign recovery")
-    if (args.campaign != "resources" and (args.resource_quick or args.resource_poll_ms is not None or
-                                          args.resource_cpu is not None)):
-        parser.error("resource options require --campaign resources")
+    if (args.recovery_scenario or args.recovery_lanes) and args.campaign != "recovery":
+        parser.error("recovery options require --campaign recovery")
+    resource_campaign = args.campaign in ("resources", "fixed-lanes")
+    if args.resource_quick and args.campaign != "resources":
+        parser.error("--resource-quick requires --campaign resources")
+    if not resource_campaign and (args.resource_poll_ms is not None or args.resource_cpu is not None):
+        parser.error("polling options require --campaign resources or fixed-lanes")
     command = [sys.executable, "-u", "experiments/run.py",
                "--topology", str(args.topology.resolve())]
     for option in ("ssh_user", "identity"):
@@ -192,18 +208,23 @@ def main() -> int:
             command.extend(("--" + option.replace("_", "-"), value))
     if args.dry_run:
         command.append("--dry-run")
-    if args.campaign in ("recovery", "resources"):
+    if args.campaign == "recovery" or resource_campaign:
         topo = Topology.load(args.topology)
-        if len(topo.replicas) != 3 or len(topo.clients) != 5:
-            parser.error(f"the {args.campaign} campaign requires three replicas and five clients")
-        if args.campaign == "resources":
+        if len(topo.replicas) != 3 or (args.campaign != "fixed-lanes" and len(topo.clients) != 5):
+            parser.error(f"the {args.campaign} campaign requires three replicas"
+                         + (" and five clients" if args.campaign != "fixed-lanes" else ""))
+        if resource_campaign:
             interval = 1000 if args.resource_poll_ms is None else args.resource_poll_ms
             if not 250 <= interval <= 2000 or (args.resource_cpu is not None and args.resource_cpu < 0):
                 parser.error("resource interval must be 250..2000 ms and optional CPU ID must be nonnegative")
-            selected = resource_suites(args.repetitions, interval, args.resource_cpu, args.resource_quick)
+            if args.campaign == "fixed-lanes":
+                selected = fixed_lane_suites(args.repetitions, interval, args.resource_cpu)
+            else:
+                selected = resource_suites(args.repetitions, interval, args.resource_cpu, args.resource_quick)
         else:
             selected = (
-                (name, suite) for name, suite in recovery_suites(args.repetitions, topo.clients[-1])
+                (name, dict(suite, mu_lanes=args.recovery_lanes or 1))
+                for name, suite in recovery_suites(args.repetitions, topo.clients[-1])
                 if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
             )
     else:
@@ -217,7 +238,7 @@ def main() -> int:
     failed = []
     plot_python = None
     try:
-        if args.campaign in ("recovery", "resources") and not args.dry_run:
+        if (args.campaign == "recovery" or resource_campaign) and not args.dry_run:
             try:
                 print("DEPENDENCIES controller plots started", flush=True)
                 plot_python = setup_plotting()
@@ -235,7 +256,7 @@ def main() -> int:
             suite_file.write_text(json.dumps(dict(suite, name=name), indent=2) + "\n")
             print(f"CAMPAIGN {name}", flush=True)
             argv = [*command, "--suite", str(suite_file), "--skip-deploy", "--skip-build", "--keep-going"]
-            if args.campaign != "resources":
+            if not resource_campaign:
                 argv.append("--profile-leader")
             if not run_one(argv, output / f"{name}.log", runs):
                 failed.append(name)
@@ -246,7 +267,7 @@ def main() -> int:
                 subprocess.run([plot_python, f"experiments/{name}", "--output", str(output / "plots"),
                                 *map(str, sorted(runs))], cwd=ROOT, check=True)
             except subprocess.CalledProcessError as error:
-                if args.campaign == "resources" and error.returncode == 2:
+                if resource_campaign and error.returncode == 2:
                     failed.append("resource-collection")
                 else:
                     failed.append("plots")

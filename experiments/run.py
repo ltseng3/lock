@@ -186,15 +186,23 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     return ["./build/lock_server" if node.role == "replica" else "./build/lock_client",
             *common]
 
+def rdma_memlock_kib(node, smoke: bool = False) -> int:
+    return 128 * 1024 if smoke or node.role == "client" else 512 * 1024
+
+
 def start_node(remote: Remote, node, remote_dir: str,
-               run_name: str, argv: list[str]) -> None:
+               run_name: str, argv: list[str], smoke: bool = False) -> None:
     folder = f"{remote_dir}/runs/{run_name}"
     cmd = shlex.join(argv)
-    launch_process(remote, node, remote_dir, folder, cmd, "node.log", "pid")
+    launch_process(remote, node, remote_dir, folder, cmd, "node.log", "pid",
+                   memlock_kib=rdma_memlock_kib(node, smoke))
 
 
-def launch_process(remote, node, remote_dir, folder, cmd, log, pid):
+def launch_process(remote, node, remote_dir, folder, cmd, log, pid, *, memlock_kib=None):
+    memlock = (f"source experiments/rdma_memlock.sh && ensure_rdma_memlock {memlock_kib} || exit; "
+               if memlock_kib is not None else "")
     launch = (f"mkdir -p {shlex.quote(folder)} && cd {shlex.quote(remote_dir)} || exit; "
+              f"{memlock}"
               f"nohup {cmd} > {shlex.quote(folder + '/' + log)} 2>&1 < /dev/null "
               f"& echo $! > {shlex.quote(folder + '/' + pid)}")
     remote.command(node, launch)
@@ -306,7 +314,7 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
             remote.parallel(topo.nodes, lambda node: start_resource_poll(
                 remote, topo, node, remote_dir, folder, suite))
         remote.parallel(topo.nodes, lambda node: start_node(
-            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke)))
+            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke), smoke))
         wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
                  min(120, suite.get("watchdog_seconds", 90)))
         return {}
@@ -329,7 +337,8 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
             control = participants.get(node.id)
             if control:
                 cmd = shlex.join(control.agent_command(node.id, folder, argv))
-                launch_process(remote, node, remote_dir, folder, cmd, "control.log", "launcher.pid")
+                launch_process(remote, node, remote_dir, folder, cmd, "control.log", "launcher.pid",
+                               memlock_kib=rdma_memlock_kib(node))
             else:
                 start_node(remote, node, remote_dir, name, argv)
 
@@ -384,7 +393,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
             if case.get("resource_mode") == "poll":
                 start_resource_poll(remote, topo, node, remote_dir, folder, suite)
             start_node(remote, node, remote_dir, name,
-                       process_command(topo, node, suite, case, smoke))
+                       process_command(topo, node, suite, case, smoke), smoke)
         manifest["dry_run"] = True
         (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         return manifest

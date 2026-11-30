@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
 from cluster import Topology
-from run import BOOTSTRAP, bootstrap_node, build_command
+from run import BOOTSTRAP, bootstrap_node, build_command, launch_process, rdma_memlock_kib, start_node
 
 
 class TestCloudLabBootstrap(unittest.TestCase):
@@ -38,11 +38,12 @@ class TestCloudLabBootstrap(unittest.TestCase):
                     build-essential)
                         ln -sf "$MOCK_PACKAGES/make" "$MOCK_BIN/make"
                         ln -sf "$MOCK_PACKAGES/c++" "$MOCK_BIN/c++" ;;
+                    util-linux) ln -sf "$MOCK_PACKAGES/prlimit" "$MOCK_BIN/prlimit" ;;
                     libibverbs-dev) printf 'verbs' > "$MOCK_BIN/verbs-installed" ;;
                 esac
             done
         ''')
-        for executable in ("rsync", "python3", "make"):
+        for executable in ("rsync", "python3", "make", "prlimit"):
             self.script(self.packages, executable, "exit 0")
         self.script(self.packages, "cmake", 'printf "cmake version 3.16.3\\n"')
         self.script(self.packages, "c++", "exit 1")
@@ -68,7 +69,7 @@ class TestCloudLabBootstrap(unittest.TestCase):
         calls = self.install_log.read_text().splitlines()
         self.assertEqual(sum(line.endswith(" update") for line in calls), 1)
         self.assertEqual(len(calls), 4)
-        self.assertTrue(calls[1].endswith("rsync python3 cmake build-essential"))
+        self.assertTrue(calls[1].endswith("rsync util-linux python3 cmake build-essential"))
         self.assertTrue(calls[2].endswith("g++-10"))
         self.assertTrue(calls[3].endswith("libibverbs-dev ibverbs-providers"))
         self.install_log.unlink()
@@ -80,7 +81,7 @@ class TestCloudLabBootstrap(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.install_log.read_text().splitlines()
         self.assertEqual(len(calls), 2)
-        self.assertTrue(calls[-1].endswith("rsync python3"))
+        self.assertTrue(calls[-1].endswith("rsync util-linux python3"))
         self.assertFalse((self.bin / "cmake").exists())
 
     def test_missing_privilege_is_reported_before_apt(self):
@@ -102,3 +103,57 @@ class TestCloudLabBootstrap(unittest.TestCase):
         self.assertIn("-DCMAKE_CXX_COMPILER=/opt/compilers/g++-10", command)
         for target in ("lock_client", "lock_server", "lock_rdma_smoke"):
             self.assertIn(f"test -x build/{target}", command)
+
+    def test_memlock_scope_differs_between_benchmarks_and_sampler(self):
+        topo = Topology.load(ROOT / "experiments/topologies/apt8.json")
+        remote = mock.Mock()
+        node = topo.by_id(1)
+        start_node(remote, node, "/tmp/lock-test", "smoke", ["./build/lock_rdma_smoke"], smoke=True)
+        cmd = remote.command.call_args.args[1]
+        self.assertIn("ensure_rdma_memlock 131072", cmd)
+        self.assertLess(cmd.index("ensure_rdma_memlock"), cmd.index("nohup"))
+        launch_process(remote, node, "/tmp/lock-test", "/tmp/lock-test/runs/fault",
+                       "python3 experiments/recovery_control.py", "control.log", "launcher.pid",
+                       memlock_kib=rdma_memlock_kib(node))
+        self.assertIn("ensure_rdma_memlock 524288", remote.command.call_args.args[1])
+        launch_process(remote, node, "/tmp/lock-test", "/tmp/lock-test/runs/perf", "python3 sampler",
+                       "resource.log", "resource.pid")
+        self.assertNotIn("ensure_rdma_memlock", remote.command.call_args.args[1])
+
+    def test_memlock_is_inherited_by_the_benchmark_child(self):
+        script = ROOT / "experiments/rdma_memlock.sh"
+        result = subprocess.run(
+            ["/bin/bash", "-c", 'ulimit -Sl 1 && source "$1" && ensure_rdma_memlock 64 && '
+             '/bin/bash -c "ulimit -Sl"', "test", str(script)],
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(int(result.stdout.strip()), 64)
+
+    def test_low_hard_limit_targets_only_launch_shell(self):
+        script = ROOT / "experiments/rdma_memlock.sh"
+        mock_limits = '''
+            limit_file=$2
+            ulimit() {
+                if [[ $# -gt 1 ]]; then return 1; fi
+                if [[ -f "$limit_file" ]]; then printf '262144\\n'; else printf '65536\\n'; fi
+            }
+            prlimit() {
+                [[ $1 == --pid && $2 == $$ && $3 == --memlock=268435456:268435456 ]] || return 1
+                [[ $3 != "$failure" ]] || return 1
+                printf raised > "$limit_file"
+            }
+            sudo() { [[ $1 == -n ]] && shift && "$@"; }
+            failure=$3
+            source "$1" && ensure_rdma_memlock 131072
+        '''
+        limit = self.root / "mock-limit"
+        for failure in ("--memlock=268435456:268435456", ""):
+            result = subprocess.run(["/bin/bash", "-c", mock_limits, "test", str(script), str(limit), failure],
+                                    capture_output=True, text=True, timeout=10)
+            if failure:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("current soft=65536 hard=65536 KiB", result.stderr)
+                self.assertFalse(limit.exists())
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(limit.read_text(), "raised")

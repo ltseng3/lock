@@ -95,6 +95,7 @@ setup_node() {
     local mode=$1 compiler package
     local missing=()
     command -v rsync >/dev/null || missing+=(rsync)
+    command -v prlimit >/dev/null || missing+=(util-linux)
     python_ok || missing+=(python3)
     if [[ $mode == --build ]]; then
         cmake_ok || missing+=(cmake)
@@ -104,6 +105,7 @@ setup_node() {
     fi
     apt_install "${missing[@]}"
     command -v rsync >/dev/null || fail "rsync is still unavailable"
+    command -v prlimit >/dev/null || fail "prlimit is still unavailable"
     python_ok || fail "Python 3.8 or later is required"
     if [[ $mode != --build ]]; then
         return

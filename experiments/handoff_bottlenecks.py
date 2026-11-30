@@ -116,6 +116,19 @@ def recovery_suites(repetitions: int, victim: int):
                     replication_batch=8)
 
 
+def resource_suites(repetitions: int, interval_ms: int, cpu: int | None, quick: bool):
+    wanted = {"mu-lanes-1", "mu-lanes-4", "handoff-push-lanes-1", "handoff-all-lanes-1",
+              "handoff-all-lanes-4", "fixed-publication-16"}
+    for name, suite in peak_suites(repetitions):
+        if name not in wanted or (quick and name != "fixed-publication-16"):
+            continue
+        settings = dict(duration_seconds=5, resource_modes=["off", "poll", "profile"],
+                        resource_poll_ms=interval_ms, resource_cpu=cpu)
+        if quick:
+            settings.update(distributions=["uniform"], outstanding=[4, 32])
+        yield name, dict(suite, **settings)
+
+
 def run_one(argv: list[str], log: Path, runs: set[Path]) -> bool:
     with log.open("w", encoding="utf-8") as output, subprocess.Popen(
         argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -136,12 +149,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, default=ROOT / "experiments/topologies/apt8.json")
     parser.add_argument("--repetitions", type=int, default=3)
-    parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery"), default="bottlenecks",
-                        help="Choose a bottleneck, peak-throughput, or recovery sweep")
+    parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery", "resources"),
+                        default="bottlenecks", help="Choose the experiment sweep")
     parser.add_argument("--recovery-scenario",
                         choices=("none", "client", "follower", "leader", "client-then-leader",
                                  "leader-then-client", "overlap"),
                         help="Run only this scenario in the recovery campaign")
+    parser.add_argument("--resource-quick", action="store_true",
+                        help="Only fixed-deadline Handoff, uniform, at low and high load")
+    parser.add_argument("--resource-poll-ms", type=int,
+                        help="Per-node resource sampling period in ms (250..2000, default 1000)")
+    parser.add_argument("--resource-cpu", type=int,
+                        help="Pin the sampler to this CPU ID on each node")
     parser.add_argument("--ssh-user")
     parser.add_argument("--identity")
     parser.add_argument("--skip-setup", action="store_true",
@@ -152,6 +171,9 @@ def main() -> int:
         parser.error("--repetitions must be at least one")
     if args.recovery_scenario and args.campaign != "recovery":
         parser.error("--recovery-scenario requires --campaign recovery")
+    if (args.campaign != "resources" and (args.resource_quick or args.resource_poll_ms is not None or
+                                          args.resource_cpu is not None)):
+        parser.error("resource options require --campaign resources")
     command = [sys.executable, "-u", "experiments/run.py",
                "--topology", str(args.topology.resolve())]
     for option in ("ssh_user", "identity"):
@@ -159,19 +181,25 @@ def main() -> int:
             command.extend(("--" + option.replace("_", "-"), value))
     if args.dry_run:
         command.append("--dry-run")
-    if args.campaign == "recovery":
+    if args.campaign in ("recovery", "resources"):
         topo = Topology.load(args.topology)
         if len(topo.replicas) != 3 or len(topo.clients) != 5:
-            parser.error("the recovery study requires three replicas and five clients")
-        selected = (
-            (name, suite) for name, suite in recovery_suites(args.repetitions, topo.clients[-1])
-            if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
-        )
+            parser.error(f"the {args.campaign} campaign requires three replicas and five clients")
         if not args.dry_run:
             try:
                 import matplotlib
             except ImportError:
-                parser.error("install matplotlib for recovery plots: python3 -m pip install --user matplotlib")
+                parser.error("install matplotlib for plots: python3 -m pip install --user matplotlib")
+        if args.campaign == "resources":
+            interval = 1000 if args.resource_poll_ms is None else args.resource_poll_ms
+            if not 250 <= interval <= 2000 or (args.resource_cpu is not None and args.resource_cpu < 0):
+                parser.error("resource interval must be 250..2000 ms and optional CPU ID must be nonnegative")
+            selected = resource_suites(args.repetitions, interval, args.resource_cpu, args.resource_quick)
+        else:
+            selected = (
+                (name, suite) for name, suite in recovery_suites(args.repetitions, topo.clients[-1])
+                if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
+            )
     else:
         selected = (peak_suites if args.campaign == "peak" else suites)(args.repetitions)
 
@@ -189,15 +217,22 @@ def main() -> int:
             suite_file = output / f"{name}.json"
             suite_file.write_text(json.dumps(dict(suite, name=name), indent=2) + "\n")
             print(f"CAMPAIGN {name}", flush=True)
-            argv = [*command, "--suite", str(suite_file), "--profile-leader",
-                    "--skip-deploy", "--skip-build", "--keep-going"]
+            argv = [*command, "--suite", str(suite_file), "--skip-deploy", "--skip-build", "--keep-going"]
+            if args.campaign != "resources":
+                argv.append("--profile-leader")
             if not run_one(argv, output / f"{name}.log", runs):
                 failed.append(name)
     finally:
-        if args.campaign == "recovery" and not args.dry_run and runs:
+        if args.campaign in ("recovery", "resources") and not args.dry_run and runs:
             try:
-                from plot_recovery import render
-                render(runs, output / "plots")
+                if args.campaign == "recovery":
+                    from plot_recovery import render
+                    render(runs, output / "plots")
+                else:
+                    from plot_resources import render
+                    if not render(runs, output / "plots"):
+                        failed.append("resource-collection")
+                        print("RESOURCE_INCOMPLETE see plots/resource-errors.csv", flush=True)
             except Exception as error:
                 failed.append("plots")
                 (output / "plot-error.txt").write_text(str(error) + "\n")

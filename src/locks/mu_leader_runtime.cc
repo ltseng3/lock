@@ -16,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <pthread.h>
 #include <vector>
 
 namespace lock {
@@ -55,6 +56,7 @@ void replication_loop(Shared& s, rdma::Transport& net,
                       const std::vector<NodeId>& replicas,
                       size_t lock_count, size_t window, bool profile,
                       size_t lane, size_t lane_count, size_t replication_batch) {
+    pthread_setname_np(pthread_self(), ("lock-repl-" + std::to_string(lane)).c_str());
     try {
         MuCompactLog log(net, replicas, window, 0, lane, lane_count);
         MuState state(lock_count);
@@ -141,6 +143,7 @@ void mu_communication_loop(
     const std::vector<NodeId>& clients, size_t lock_count,
     bool profile, size_t lane, size_t lane_count,
     std::atomic<bool>& started, size_t communication_batch) {
+    pthread_setname_np(pthread_self(), ("lock-comm-" + std::to_string(lane)).c_str());
     // Each worker owns client-facing QPs and CQ for exactly one lane.
     // Only lane zero runs Ready/Stop barriers.
     std::vector<rdma::Completion> completions;

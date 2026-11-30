@@ -20,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <pthread.h>
 #include <vector>
 
 namespace lock {
@@ -62,6 +63,7 @@ void replication_loop(Shared& s, rdma::Transport& net,
                       size_t window, bool profile,
                       size_t lane, size_t lane_count, size_t replication_batch, bool gc,
                       HandoffDeadline deadline, bool promoted, uint64_t recovered) {
+    pthread_setname_np(pthread_self(), ("lock-repl-" + std::to_string(lane)).c_str());
     try {
         // Half the registered log area holds 8-byte replicated headers. The
         // adjacent half holds one 8-byte marker per slot, written by the
@@ -258,6 +260,7 @@ void handoff_communication_loop(
     const std::vector<NodeId>& clients, size_t lock_count,
     bool profile, size_t lane, size_t lane_count,
     std::atomic<bool>& started, size_t communication_batch, bool gc, bool fixed) {
+    pthread_setname_np(pthread_self(), ("lock-comm-" + std::to_string(lane)).c_str());
     // Each worker owns client-facing QPs and CQ for exactly one lane.
     // Only lane zero runs Ready/Stop barriers.
     std::vector<rdma::Completion> completions;

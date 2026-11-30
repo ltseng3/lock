@@ -640,10 +640,9 @@ void ClientEngine::run() {
     }
     if (!barrier) throw std::runtime_error("client start barrier timeout");
     const auto start = Clock::now();
-    if (cfg_.recovery_trace) {
-        trace_start_unix_ns_ = HandoffDeadline::now() + cfg_.warmup_seconds * 1'000'000'000;
+    measurement_start_unix_ns_ = HandoffDeadline::now() + cfg_.warmup_seconds * 1'000'000'000;
+    if (cfg_.recovery_trace)
         trace_buckets_.resize(cfg_.duration_seconds * (1'000'000'000 / kTraceBucketNs));
-    }
     if (cfg_.deadline.enabled()) std::cout << "HANDOFF_CLIENT_STARTED" << std::endl;
     measurement_begin_ = start + std::chrono::seconds(cfg_.warmup_seconds);
     measurement_end_ = measurement_begin_ + std::chrono::seconds(cfg_.duration_seconds);
@@ -719,6 +718,7 @@ void ClientEngine::print_result() {
               << ",\"latency_samples\":" << latency_samples_.size()
               << ",\"latency_sample_capacity\":" << latency_samples_.capacity()
               << ",\"measurement_seconds\":" << cfg_.duration_seconds
+              << ",\"measurement_start_unix_ns\":" << measurement_start_unix_ns_
               << ",\"acquire_p50_ns\":" << latency.acquire.p50
               << ",\"acquire_p99_ns\":" << latency.acquire.p99
               << ",\"acquire_p999_ns\":" << latency.acquire.p999
@@ -745,7 +745,7 @@ void ClientEngine::print_result() {
     }
     std::cout << "]";
     if (!trace_buckets_.empty()) {
-        std::cout << ",\"completion_trace\":{\"start_unix_ns\":" << trace_start_unix_ns_
+        std::cout << ",\"completion_trace\":{\"start_unix_ns\":" << measurement_start_unix_ns_
                   << ",\"bucket_ns\":" << kTraceBucketNs << ",\"buckets\":[";
         for (size_t i = 0; i < trace_buckets_.size(); ++i)
             std::cout << (i ? "," : "") << trace_buckets_[i];

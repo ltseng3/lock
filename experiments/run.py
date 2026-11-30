@@ -21,6 +21,7 @@ from recovery_control import ClientCrashControl, FollowerCrashControl, RecoveryC
 from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+RESOURCE_MODES = ("off", "poll", "profile")
 
 def sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -44,13 +45,42 @@ def cases(suite: dict):
             raise ValueError("unsupported lock distribution")
         if workers < 1 or workers > 16 or workers * outstanding > 512:
             raise ValueError("logical workers * outstanding must be 1..512")
-        yield dict(backend=backend, distribution=distribution,
-                   workers=workers, outstanding=outstanding, repeat=repeat,
-                   locks=locks, critical_section_ops=critical_section_ops,
-                   handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)))
+        case = dict(backend=backend, distribution=distribution,
+                    workers=workers, outstanding=outstanding, repeat=repeat,
+                    locks=locks, critical_section_ops=critical_section_ops,
+                    handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)))
+        if modes := suite.get("resource_modes"):
+            # Adjacent modes use the same workload seed. Rotate their order across repeats.
+            offset = repeat % len(modes)
+            for mode in modes[offset:] + modes[:offset]:
+                yield dict(case, resource_mode=mode)
+        else:
+            yield case
 
 def arg(name: str, value) -> str:
     return f"--{name}={value}"
+
+
+def validate_resource_modes(suite: dict) -> None:
+    if "resource_modes" not in suite:
+        return
+    modes = suite["resource_modes"]
+    if (not isinstance(modes, list) or not modes or
+            any(mode not in RESOURCE_MODES for mode in modes) or len(set(modes)) != len(modes)):
+        raise ValueError("resource_modes must list distinct modes from off, poll, profile")
+    if (suite.get("profile_leader", False) or suite.get("handoff_recovery_trace", False) or
+            any(value is not None for key, value in (suite.get("fixed_handoff") or {}).items()
+                if key.endswith("_crash_ms"))):
+        raise ValueError("resource experiments require steady-state trials with no other diagnostics")
+    if "profile" in modes and "cas" in suite["backends"]:
+        raise ValueError("leader profiling requires Mu or Handoff")
+    interval = suite.get("resource_poll_ms", 1000)
+    if (type(interval) is not int or not 250 <= interval <= 2000 or
+            ("poll" in modes and suite["duration_seconds"] * 1000 < 2 * interval + 500)):
+        raise ValueError("resource polling needs a 250..2000 ms interval and a longer measurement window")
+    cpu = suite.get("resource_cpu")
+    if cpu is not None and (type(cpu) is not int or cpu < 0):
+        raise ValueError("resource_cpu must be a nonnegative CPU ID")
 
 
 def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
@@ -93,6 +123,10 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("follower crash must run on its own")
 
 
+def leader_profile_enabled(suite: dict, case: dict) -> bool:
+    return suite.get("profile_leader", False) or case.get("resource_mode") == "profile"
+
+
 def process_command(topo: Topology, node, suite: dict, case: dict,
                     smoke: bool = False) -> list[str]:
     common = [
@@ -108,7 +142,7 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
         if "latency_sample_capacity" in suite:
             common.append(arg("latency-sample-capacity", suite["latency_sample_capacity"]))
-    if node.role == "replica" and suite.get("profile_leader", False):
+    if node.role == "replica" and leader_profile_enabled(suite, case):
         common.append(arg("profile-leader", 1))
     if node.role == "replica" and case["backend"] in ("mu", "handoff"):
         common.extend([arg("replication-batch", suite.get("replication_batch", 8)),
@@ -164,6 +198,37 @@ def launch_process(remote, node, remote_dir, folder, cmd, log, pid):
               f"& echo $! > {shlex.quote(folder + '/' + pid)}")
     remote.command(node, launch)
 
+
+def start_resource_poll(remote, topo, node, remote_dir, folder, suite):
+    timeout = min(120, suite["watchdog_seconds"]) + suite["warmup_seconds"] + suite["duration_seconds"] + 10
+    command = ["python3", "experiments/resource_poll.py", folder, "--device", topo.device,
+               "--port", str(topo.ib_port), "--interval-ms", str(suite.get("resource_poll_ms", 1000)),
+               "--timeout", str(timeout)]
+    if suite.get("resource_cpu") is not None:
+        command += ["--cpu", str(suite["resource_cpu"])]
+    launch_process(remote, node, remote_dir, folder, shlex.join(command), "resource.log", "resource.pid")
+
+
+def collect_resource_poll(remote, node, folder, result_dir):
+    # Stop after clients report results. The sidecar flushes once and renames the completed file.
+    stop, data, pid = (shlex.quote(f"{folder}/{file}")
+                       for file in ("resource.stop", "resource.json", "resource.pid"))
+    try:
+        remote.command(node, f'touch {stop} && for i in {{1..40}}; do '
+                             f'if test -f {data}; then exit 0; fi; '
+                             f'if ! test -f {pid} || ! kill -0 "$(cat {pid})" 2>/dev/null; then break; fi; '
+                             f'sleep .1; done; test -f {data}', operation="stop resource collector")
+        path = result_dir / f"resource-{node.id}.json"
+        remote.collect(node, folder + "/resource.json", path)
+        record = json.loads(path.read_text())
+        return record.get("error")
+    except Exception as exc:
+        try:
+            remote.collect(node, folder + "/resource.log", result_dir / f"resource-{node.id}.log")
+        except Exception:
+            pass
+        return str(exc)
+
 def wait_for(remote: Remote, nodes, folder: str, token: str, timeout: float) -> None:
     """Poll all nodes concurrently and report early startup failures."""
     deadline = time.monotonic() + timeout
@@ -212,6 +277,9 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
     client_delay = fixed.get("client_crash_ms")
     follower_delay = fixed.get("follower_crash_ms")
     if leader_delay is None and client_delay is None and follower_delay is None:
+        if case.get("resource_mode") == "poll":
+            remote.parallel(topo.nodes, lambda node: start_resource_poll(
+                remote, topo, node, remote_dir, folder, suite))
         remote.parallel(topo.nodes, lambda node: start_node(
             remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke)))
         wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
@@ -278,6 +346,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     name = ("smoke" if smoke else
             f"{case['backend']}-{case['distribution']}-k{case.get('workers', 1)}-w{case['outstanding']}"
             f"-l{case['locks']}-cs{case['critical_section_ops']}-gc{case['handoff_gc']}-r{case['repeat']}")
+    if mode := case.get("resource_mode"):
+        name += f"-{mode}"
     name = f"{name}-{output_dir.name}"
     folder = f"{remote_dir}/runs/{name}"
     result_dir = output_dir / name
@@ -286,6 +356,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     nodes=[n.id for n in topo.nodes])
     if remote.dry_run:
         for node in topo.nodes:
+            if case.get("resource_mode") == "poll":
+                start_resource_poll(remote, topo, node, remote_dir, folder, suite)
             start_node(remote, node, remote_dir, name,
                        process_command(topo, node, suite, case, smoke))
         manifest["dry_run"] = True
@@ -371,7 +443,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 if gaps:
                     manifest["recovery"]["max_client_promotion_gap_ns"] = max(gaps)
             manifest["client_results"] = results
-            if suite.get("profile_leader", False) and case["backend"] in ("mu", "handoff"):
+            if leader_profile_enabled(suite, case) and case["backend"] in ("mu", "handoff"):
                 prefix = ("LEADER_PROFILE " if case["backend"] == "mu"
                           else "HANDOFF_PROFILE ")
                 manifest["leader_profile"] = [
@@ -396,6 +468,12 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
         manifest["error"] = str(exc)
         raise
     finally:
+        if case.get("resource_mode") == "poll":
+            with ThreadPoolExecutor(max_workers=len(topo.nodes)) as pool:
+                errors = list(pool.map(lambda node: collect_resource_poll(remote, node, folder, result_dir),
+                                       topo.nodes))
+            manifest["resource_errors"] = {str(node.id): error for node, error in zip(topo.nodes, errors)
+                                           if error is not None}
         # Parallelize collection and cleanup across hosts to keep fast sweeps fast.
         with ThreadPoolExecutor(max_workers=len(topo.nodes)) as pool:
             tasks = [(node, pool.submit(remote.collect, node, folder + "/node.log",
@@ -486,9 +564,6 @@ def main() -> int:
     if args.critical_section_ops is not None:
         suite["critical_section_ops"] = args.critical_section_ops
     suite.setdefault("critical_section_ops", 1)
-    if not args.smoke:
-        # Validate the workload before any remote deployment.
-        next(cases(suite), None)
     if args.profile_leader:
         suite["profile_leader"] = True
     for key, maximum, default in (("replication_batch", 16, 8),
@@ -535,6 +610,9 @@ def main() -> int:
         raise ValueError("mu_lanes must be 1..8")
     if not args.smoke:
         validate_fixed_handoff(topo, suite)
+        validate_resource_modes(suite)
+        # Validate the workload before any remote deployment.
+        next(cases(suite), None)
     commit = sha()
     remote_dir = args.remote_dir or f"/tmp/lock-{commit[:12]}"
     if not remote_dir.startswith("/tmp/lock-"):
@@ -585,7 +663,8 @@ def main() -> int:
     valid = []
     failed = 0
     with (output_dir / "summary.csv").open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=SUMMARY_FIELDS)
+        fields = SUMMARY_FIELDS + (("resource_mode",) if "resource_modes" in suite and not args.smoke else ())
+        writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         output.flush()
         for case in all_cases:
@@ -602,9 +681,13 @@ def main() -> int:
                 continue
             valid.append(record)
             if "summary" in record:
-                writer.writerow(record["summary"])
+                summary = record["summary"]
+                writer.writerow(dict(summary, resource_mode=case["resource_mode"]) if "resource_mode" in case else summary)
                 output.flush()
                 print("METRICS", format_summary(record["summary"]), flush=True)
+                if errors := record.get("resource_errors"):
+                    print("RESOURCE_ERRORS", json.dumps(errors), file=sys.stderr, flush=True)
+                    failed += 1
                 if "recovery" in record:
                     print("RECOVERY", json.dumps(record["recovery"]), flush=True)
                 if "injection" in record:

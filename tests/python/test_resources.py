@@ -1,0 +1,119 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "experiments"))
+
+from cluster import Topology
+from handoff_bottlenecks import resource_suites
+from plot_resources import collect_rows, measurement_window, resource_rates
+from resource_poll import PORT_COUNTERS, SECOND, cpu_stat, port_directory
+from run import cases, process_command, validate_resource_modes
+
+
+def sample_at(at, words, ticks):
+    def stat(name, user):
+        return dict(name=name, user=user, system=0, start_ticks=17)
+    return dict(begin_unix_ns=at * SECOND, end_unix_ns=at * SECOND + 100,
+                mono_ns=at * SECOND, counters=dict.fromkeys(PORT_COUNTERS, words),
+                process=stat("lock-comm-0", ticks * 2),
+                threads={"10": stat("lock-comm-0", ticks), "11": stat("lock-repl-0", ticks)})
+
+
+def resource_record():
+    return dict(samples=[sample_at(t, words, ticks) for t, words, ticks in
+                         [(9, 0, 0), (11, 1000, 100), (13, 2000, 300), (15, 9000, 500)]],
+                rate="56 Gb/sec (4X FDR)", clock_ticks_per_second=100, interval_ms=1000,
+                port=1, device="mlx_test", collector_cpu_seconds=0.01)
+
+
+class TestResourcePolling(unittest.TestCase):
+    def test_resource_modes_pair_seed_and_rotate(self):
+        [(name, suite)] = resource_suites(3, 1000, None, quick=True)
+        self.assertEqual(name, "fixed-publication-16")
+        validate_resource_modes(suite)
+        trials = list(cases(suite))
+        self.assertEqual(len(trials), 18)
+        self.assertEqual([c["resource_mode"] for c in trials[:9]],
+                         ["off", "poll", "profile", "poll", "profile", "off", "profile", "off", "poll"])
+        topo = Topology.load(ROOT / "experiments/topologies/apt8.json")
+        for case in trials[:3]:
+            self.assertIn("--seed=2026", process_command(topo, topo.by_id(4), suite, case))
+            command = process_command(topo, topo.by_id(1), suite, case)
+            self.assertEqual("--profile-leader=1" in command, case["resource_mode"] == "profile")
+        with self.assertRaisesRegex(ValueError, "no other diagnostics"):
+            validate_resource_modes(dict(suite, profile_leader=True))
+
+    def test_proc_stat_handles_parentheses_in_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stat"
+            fields = ["S"] + list(map(str, range(4, 53)))
+            path.write_text("42 (a thread ) name) " + " ".join(fields))
+            self.assertEqual(cpu_stat(path),
+                             dict(name="a thread ) name", user=14, system=15, start_ticks=22))
+
+    def test_port_detection_requires_unambiguous_active_infiniband(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for device, state, link in (("mlx0", 4, "InfiniBand"), ("mlx1", 1, "InfiniBand"),
+                                        ("eth", 4, "Ethernet")):
+                port = root / device / "ports/1"
+                port.mkdir(parents=True)
+                (port / "state").write_text(f"{state}: test")
+                (port / "link_layer").write_text(link)
+                (port / "lid").write_text("0x19")
+            self.assertEqual(port_directory(root, "", 1), root / "mlx0/ports/1")
+            (root / "mlx1/ports/1/state").write_text("4: ACTIVE")
+            with self.assertRaisesRegex(ValueError, "set topology device"):
+                port_directory(root, "", 1)
+            self.assertEqual(port_directory(root, "mlx1", 1), root / "mlx1/ports/1")
+
+    def test_only_complete_intervals_contribute_and_words_are_four_bytes(self):
+        clients = [dict(measurement_start_unix_ns=9 * SECOND, measurement_seconds=6),
+                   dict(measurement_start_unix_ns=10 * SECOND, measurement_seconds=5)]
+        record = resource_record()
+        window = measurement_window(clients)
+        result, threads = resource_rates(record, window)
+        self.assertEqual(result["sample_seconds"], 2)
+        self.assertEqual(result["samples"], 2)
+        self.assertEqual(result["cpu_cores"], 2)
+        self.assertEqual(result["tx_packets_per_second"], 500)
+        self.assertAlmostEqual(result["tx_gbps"], 0.000016)
+        self.assertEqual([t["cpu_cores"] for t in threads], [1, 1])
+        record["samples"][2]["counters"]["port_xmit_data"] = 0
+        with self.assertRaisesRegex(ValueError, "counter reset"):
+            resource_rates(record, window)
+
+    def test_report_pairs_trials_and_retains_missing_measurements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            (run / "suite.json").write_text(json.dumps(dict(name="mu-lanes-1", mu_lanes=1,
+                                                           resource_modes=["off", "poll", "profile"])))
+            (run / "topology.json").write_text(json.dumps(dict(replicas=[1], clients=[4])))
+            for mode, goodput, p99 in [("off", 100, 10), ("poll", 98, 11), ("profile", 91, 12)]:
+                folder = run / mode
+                folder.mkdir()
+                manifest = dict(name=mode, valid=True, nodes=[1, 4],
+                                case=dict(resource_mode=mode, repeat=1, backend="mu", distribution="uniform",
+                                          outstanding=4, workers=1),
+                                summary=dict(aggregate_pairs_per_second=goodput, acquire_p99_worst_us=p99),
+                                client_results=[dict(node=4, completed=490,
+                                                     measurement_start_unix_ns=10 * SECOND,
+                                                     measurement_seconds=5)])
+                (folder / "manifest.json").write_text(json.dumps(manifest))
+                if mode == "poll":
+                    (folder / "resource-1.json").write_text(json.dumps(resource_record()))
+            trials, nodes, threads, pairs, errors = collect_rows([run])
+            self.assertEqual(len(trials), 3)
+            self.assertEqual(len(nodes), 1)
+            self.assertEqual(len(threads), 2)
+            self.assertEqual(errors[0]["node"], 4)
+            self.assertEqual(pairs[0]["outstanding"], 4)
+            self.assertEqual(pairs[0]["repeat"], 1)
+            self.assertEqual(pairs[0]["off_order"], 3)
+            self.assertEqual(pairs[0]["mode_order"], 1)
+            self.assertEqual(pairs[0]["goodput_delta_pct"], -2)
+            self.assertEqual(pairs[0]["p99_delta_pct"], 10)

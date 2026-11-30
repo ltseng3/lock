@@ -133,7 +133,7 @@ private:
     Clock::time_point last_old_completion_{};
     uint64_t promotion_gap_ns_ = 0;
     static constexpr uint64_t kTraceBucketNs = 10'000'000;
-    uint64_t trace_start_unix_ns_ = 0;
+    uint64_t measurement_start_unix_ns_ = 0;
     std::vector<uint64_t> trace_buckets_;
     size_t skipped_ = 0, abandoned_ = 0, fallback_ = 0, completed_after_promotion_ = 0;
     uint64_t handoffs_sent_ = 0;

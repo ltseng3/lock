@@ -140,3 +140,42 @@ that contain `suite.json` to `experiments/plot_recovery.py`:
 ```bash
 python3 experiments/plot_recovery.py --output plots results/RUN_DIRECTORY
 ```
+
+## CPU, network, and diagnostics overhead
+
+On the CloudLab controller, run a short check before collecting the full resource sweep.
+
+```bash
+python3 -c 'import matplotlib' || python3 -m pip install --user matplotlib
+python3 -u experiments/handoff_bottlenecks.py --campaign resources \
+    --resource-quick --repetitions 1 --topology experiments/topologies/apt8.json
+```
+
+The quick sweep runs six trials at 80 and 640 total outstanding requests.
+Remove `--resource-quick --repetitions 1` for the full sweep with three
+repetitions. It uses uniform and Zipf 0.99 workloads at 80, 320, and 640
+outstanding requests. It compares one-lane Mu, push Handoff, Handoff with
+peer READ and GC, and fixed-deadline Handoff, plus four-lane Mu and Handoff
+with peer READ and GC. Each seed runs in three modes with rotated order.
+
+| Mode | What runs |
+|---|---|
+| `off` | Benchmark alone |
+| `poll` | An external sampler on each node reads Linux process and thread CPU time and RDMA port counters once per second |
+| `profile` | The benchmark's existing `--profile-leader` counters and periodic log output |
+
+The sampler keeps snapshots in memory and flushes after the trial. It uses
+the common client measurement window with a 100 ms margin at each boundary,
+so host clocks need to agree within that margin. If more than one InfiniBand
+device is active on the configured port, set `device` in the topology. Port
+counters include all traffic on that port. `--resource-cpu` can pin the
+sampler to a CPU ID reserved for it on every node. Leave it unset if none
+is reserved. `--resource-poll-ms` changes the sampling period.
+
+The archive printed on the `UPLOAD` line includes raw snapshots and logs,
+goodput–latency and leader utilization plots, and `diagnostics-overhead.csv`
+with paired goodput and worst-client acquisition p99 changes against `off`.
+`node-resources.csv` and `thread-resources.csv` contain CPU, TX/RX rate,
+and packet-rate details. `resource-errors.csv` lists missing or invalid counter
+windows. A busy-polling worker can use a full core at low load. Read the
+resource graphs alongside the goodput and p99 curves.

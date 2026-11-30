@@ -688,7 +688,7 @@ void Transport::fence_peer(NodeId peer) {
         throw std::logic_error("fencing requires fixed-deadline transport");
     c.failed = c.failure_reported = true;
     if (c.qp) {
-        check(!ibv_destroy_qp(c.qp), "fence old leader QP");
+        check(!ibv_destroy_qp(c.qp), "fence peer QP");
         c.qp = nullptr;
     }
 }

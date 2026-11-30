@@ -1,225 +1,142 @@
-# lock
+# RDMA locks
 
-RDMA locking implementations and experiment runner. Three lock backends (CAS, replicated Mu, direct handoff), a shared workload driver and CloudLab deployment scripts.
+This repository contains a shared RDMA transport, three lock backends, and a
+workload runner. Clients and replicas establish reliable connected (RC) queue
+pairs at startup. Clients then use SEND, WRITE, READ, or CAS according to the
+backend. The same client driver supplies key distributions, concurrency, and
+critical-section work to all backends.
 
-## Local core build
+## Backends
 
-    cmake -S . -B build -DLOCK_WITH_RDMA=OFF
-    cmake --build build -j
-    (cd build && ctest --output-on-failure)
+| Backend | Acquire | Release |
+|---|---|---|
+| CAS | RDMA compare-and-swap on the key's owner | RDMA WRITE or guarded CAS |
+| Mu | The leader replicates the acquisition and grants ownership in per-key order | The leader replicates the release and advances the queue |
+| Handoff | The leader replicates the acquisition and assigns its immediate predecessor | The client records release with RDMA WRITE and can pass ownership directly to its successor |
 
-Hardware tests require InfiniBand and libibverbs. See docs/architecture.md.
+Mu and Handoff use a compact, append-only replicated log. In the ordinary
+multi-lane configuration, each key maps to one lane. A lane owns its log
+range, replication queues, and lock state. Independent keys can use different
+lanes while all operations on a given key share one order. Handoff also has
+a fixed-deadline mode with three replicas and one lane.
 
-## CloudLab build toolchain
+## Fixed-deadline Handoff
 
-The project accepts **CMake 3.16.3** (the Ubuntu 20.04 system version). It still
-requires a compiler and standard library implementing C++20; GCC 10 or newer is
-recommended. If the system C++ compiler is too old, install `g++-10` and use
-`CXX=g++-10 cmake -S . -B build` to configure a **fresh** build directory.
+### Acquiring and releasing a lock
 
-## Fixed-deadline Handoff developer guide
+1. The client submits an acquisition with a fresh request ID and an absolute
+   deadline. The leader packs it into a pair of 64-bit words. The first word
+   identifies the request, and the second contains its deadline.
+2. The leader writes a batch of records to each follower before publishing
+   its end index with an ordered, signaled WRITE on the same queue pair.
+   The leader counts its own copy and advances the committed prefix when a
+   follower's completion establishes a majority. The full batch can hold
+   16 acquisitions across two inline payload WRITEs.
+3. The leader sends `ORDER` to the requesting client and, in the push path,
+   `NEXT` to its immediate predecessor on that key. `ORDER` establishes the
+   predecessor. If one exists, the client waits for a matching `HANDOFF` or
+   leader `GRANT` before starting. It starts at most once and first checks
+   `now + clock_error + work_bound < deadline`. A request known locally to
+   have skipped execution can retry at the tail with a fresh ID.
+4. After protected work drains, the client can send `HANDOFF` to the next
+   owner. It publishes a separate release marker containing the exact
+   request ID for the log slot. Each follower has a bounded,
+   best-effort marker queue. The current leader's marker queue controls
+   client backpressure and shutdown draining. Batching reduces posting
+   calls and completion entries without waiting for a batch to fill.
 
-The fixed-deadline Handoff mode implements the push protocol and Algorithm 4
-from the MuLock v0.5 reference. Its recovery configuration uses three replicas,
-one replication lane, a single controller-triggered promotion, and crash-stop
-clients. The replica order in the topology names the original leader,
-replacement, and witness. The benchmark's optional protected WRITE targets the
-witness, which stays online in the leader and client crash suites.
+The leader advances each key's resolved prefix as matching markers arrive.
+After `now - clock_error >= deadline`, it may create a marker for an expired
+request. It sends a fallback grant only after all earlier acquisitions on the
+key have resolved. The push policy gives a direct handoff a short grace period.
 
-### Protocol and code
+### Failure handling
 
-- **Acquire and authorize.** The client assigns a fresh request ID and an
-  absolute deadline at submission. Mu exposes the record after a quorum
-  completes replication. The leader sends `ORDER` and, for a contended push
-  acquisition, sends `NEXT` to its immediate predecessor on that key. A
-  predecessor-free `ORDER`, a matching `HANDOFF`, or a matching leader `GRANT`
-  after `ORDER` authorizes the client once. See
-  [handoff_state.cc](src/locks/handoff_state.cc) and
-  [client.cc](src/bench/client.cc).
-- **Drain and release.** The client checks `now + clock_error + work_bound < E`
-  before it issues any protected effects. After the work drains or is skipped,
-  a valid `NEXT` lets it send `HANDOFF` independently of marker-write credits.
-  It queues an exact-ID marker WRITE to each replica with independent credits.
-  Only requests known locally to have skipped work can retry at the tail with
-  a fresh ID. See [handoff_client_recovery.cc](src/bench/handoff_client_recovery.cc).
-- **Client failure.** A leader may synthesize a release marker when
-  `now - clock_error >= E`. Transport failure can stop attempts to use a QP.
-  The deadline or a valid marker supplies the evidence that protected effects
-  have permanently ceased. The leader advances the resolved prefix per key and
-  can grant the next live request once every earlier acquisition for that key
-  has resolved. The push path defaults to a 100 µs grace before this fallback
-  grant. The leader-mediated policy sends the grant as soon as the prefix resolves.
-- **Replicate.** The fixed layout keeps a packed request and deadline together
-  in a 16-byte record, an aligned 8-byte release word per slot, and an aligned
-  publication frontier. Each RC QP writes the records before publishing its
-  frontier. The frontier completion advances the leader's quorum progress.
-  See [handoff_layout.h](include/lock/locks/handoff_layout.h) and
-  [mu_compact_log.cc](src/locks/mu_compact_log.cc).
-- **Recover.** After the supervisor confirms that the original leader has
-  exited, both survivors fence its replication QPs. The replacement repairs
-  the longer published prefix onto the shorter survivor and merges exact-ID
-  markers from both. All recovered requests must resolve by release evidence
-  or their committed deadlines before the replacement admits work. It then
-  resumes the normal leader runtime at the end of the recovered log.
-  See [handoff_recovery.cc](src/locks/handoff_recovery.cc).
+- **Client crash.** Other clients can publish their releases normally. The
+  leader resolves the crashed client's missing markers by deadline and can
+  grant the next eligible request.
+- **Follower stall or crash.** An RDMA failure can remove a follower from
+  publication. The leader can also close a follower's queue pair after its
+  batch credits stay full for 50 ms without completion progress, provided
+  the other live follower has already published the whole posted prefix.
+  New commits still require the leader and a live follower. The leader
+  leaves an isolated follower out for the rest of its tenure. It stops
+  service if it loses the majority.
+- **Leader crash.** The controller confirms the old process has exited and
+  signals the two survivors. They close its replication queue pairs. The
+  replacement repairs the shorter published prefix, merges exact-ID
+  release markers, and resolves missing markers by deadline. It enters
+  service only after the whole old prefix has resolved, then sends
+  `RecoveryReady` so clients switch leaders.
 
-The testbed supplies a shared physical clock epoch, the configured maximum
-clock error on every participant, ordered RC publication with CPU/DMA-visible
-aligned marker and frontier words, and a hard work bound covering scheduling
-and outstanding effects even after a client crash. The prototype uses
-`system_clock` for deadline checks and `steady_clock` for measuring intervals.
-For the empty-section test, the deadline contract still covers scheduling
-between the check and the end of the protected section. The CloudLab suites
-contain illustrative timing values. Set them to bounds justified for your
-testbed before using the results to support a recovery claim. Keep the witness
-online for suites that issue a protected data WRITE. Log slots are append-only
-for the lifetime of a trial, and the trial must fit in the registered log area.
+This mode assumes crash-stop processes, one leader promotion, a shared
+physical clock epoch, a known clock-error bound, and ordered, CPU-visible
+RDMA publication. The work bound covers scheduling and all outstanding
+effects, including effects already issued when a client crashes. The
+benchmark's protected WRITE targets the final replica in the topology.
+That replica must stay available for trials with a protected WRITE. Log
+slots are append-only, and runs must fit the registered log space.
 
-### CloudLab smoke and recovery trials
+## Code reading roadmap
 
-Use the experiment controller host in your topology. The first command tests
-the links and builds the branch on all hosts. The remaining commands reuse
-that deployment and write separate trial manifests. The runner prints per-node
-`DEPLOY` and `BUILD` progress before `PLAN`. The smoke executable checks
-RDMA connectivity without using any lease timing settings.
+| Step | Files | What to follow |
+|---:|---|---|
+| 1 | [Wire types](include/lock/types.h), [client entry point](src/client_main.cc), [server entry point](src/server_main.cc) | How the topology, backend, options, and wire messages connect |
+| 2 | [Client engine](src/bench/client.cc), [workload selection](src/bench/workload.cc) | One operation from key selection through authorization, protected work, release, and benchmark completion |
+| 3 | [Mu state](src/locks/mu_state.cc), [Mu runtime](src/locks/mu_leader_runtime.cc), [Handoff state](src/locks/handoff_state.cc), [Handoff runtime](src/locks/handoff_leader_runtime.cc) | Where per-key order is decided and how replication and communication workers exchange requests and responses |
+| 4 | [Compact log](src/locks/mu_compact_log.cc), [replication progress](include/lock/locks/replication_progress.h), [Handoff layout](include/lock/locks/handoff_layout.h), [lane layout](include/lock/locks/lane_layout.h) | How records, release markers, and completion credits map to memory and quorum progress |
+| 5 | [Deadline checks](include/lock/locks/handoff_deadline.h), [client recovery](src/bench/handoff_client_recovery.cc), [leader recovery](src/locks/handoff_recovery.cc) | Clock guards, follower marker backpressure, prefix repair, and the barrier before replacement service |
+| 6 | [RDMA transport](src/rdma/transport.cc), [smoke test](src/rdma/smoke_main.cc) | Queue-pair bootstrap, inline writes, completion polling, and transport failures |
+| 7 | [Cluster runner](experiments/run.py), [fault controller](experiments/recovery_control.py), [plotter](experiments/plot_recovery.py) | Deployment, fault injection, per-trial artifacts, and recovery plots |
 
-```bash
-cd ~/lock
-git fetch origin codex/handoff-fixed-deadline
-git switch --track origin/codex/handoff-fixed-deadline
+The hardware-free [client tests](tests/unit/peer_read_client_test.cc),
+[leader tests](tests/unit/leader_batch_test.cc), and
+[takeover tests](tests/unit/fixed_handoff_recovery_test.cc) exercise message
+ordering, release-marker backpressure, quorum progress, and prefix repair.
 
-python3 experiments/run.py --topology experiments/topologies/apt8.json --smoke
+## Build and test
 
-for mode in push leader-mediated client-crash leader-crash combined; do
-    python3 experiments/run.py \
-        --topology experiments/topologies/apt8.json \
-        --suite "experiments/suites/fixed-handoff-${mode}.json" \
-        --skip-deploy --skip-build --show-clients || break
-done
-```
-
-Use `--critical-section-ops 0` for an empty-section run, or keep the default
-single 8-byte WRITE. The fault timestamps are offsets from each victim's
-service-start marker. Inspect supervisor logs and `injection` in the manifest
-to confirm both faults ran in the combined trial. Choose offsets farther apart
-if testing a specific ordering. The runner checks for a completed barrier and
-successful post-promotion work in leader-crash trials. Each manifest includes
-surviving clients' throughput and latency, expired requests, leader grants,
-and the replacement's prefix recovery and barrier times. `completed` counts
-successful operations. A killed client's results are absent from the aggregate.
-
-To locate the latest manifest for each configuration after a run:
+Use CMake 3.16 or newer and a C++20 compiler. GCC 10 or newer is recommended.
+Build the hardware-free tests without an RDMA device:
 
 ```bash
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-seen = set()
-for suite in sorted(Path("results").glob("*/suite.json"),
-                    key=lambda p: p.stat().st_mtime, reverse=True):
-    name = json.loads(suite.read_text()).get("name", "")
-    if name.startswith("fixed-handoff-") and name not in seen:
-        seen.add(name)
-        print(name, *sorted(suite.parent.rglob("manifest.json")), sep="\n  ")
-PY
+cmake -S . -B build -DLOCK_WITH_RDMA=OFF
+cmake --build build -j
+(cd build && ctest --output-on-failure)
+python3 -m unittest discover -s tests/python
 ```
 
-### CloudLab bottleneck sweep
-
-Run this on the controller to build and smoke-test once, run the sweep, and
-package the run directories and console logs. Upload the archive printed by
-the final `UPLOAD` line. It also contains the available results from any
-suite that failed.
+CloudLab runs require InfiniBand and the libibverbs development package.
+Run commands on the controller named in the topology file:
 
 ```bash
-python3 -u experiments/handoff_bottlenecks.py --topology experiments/topologies/apt8.json
+python3 -u experiments/run.py --topology experiments/topologies/apt8.json --smoke
 ```
 
-The sweep matches the prior report's 1,000-lock workload, 80 and 320 outstanding
-requests across five clients, uniform and Zipf 0.99 distributions, empty
-critical sections, and three repetitions. It uses shorter trials to limit
-append-only log growth. `report-legacy` uses the report's 512-entry replication
-window and batch of 16. `matched-legacy` uses the fixed-deadline path's window
-of 256 and batch of eight. The fixed suite compares release-marker batches of
-one and up to 16, with no delay to wait for a full batch. Separate tests vary
-the replication window or replication batch, test one hot lock with and
-without a protected WRITE, and compare 2 s and 5 s crash histories.
-
-Client results include per-replica marker WRs, posting calls, CQEs and peak
-pending markers. The recovery result includes the marker merge, quiescence
-wait and marker copy times. The client interruption is measured on each
-client's local monotonic clock from its last completion under the old leader
-to its first under the replacement. The manifest includes both leaders'
-profiles for crash trials.
-
-
-### Optimized Mu and Handoff sweep
-
-Run this on the CloudLab controller to find the best measured settings for
-each backend and compare them at matching lane counts.
-
-```bash
-python3 -u experiments/handoff_bottlenecks.py --campaign peak \
-    --topology experiments/topologies/apt8.json
-```
-
-The default is 216 trials plus smoke. Use `--repetitions 1` for a shorter
-screening run. Upload the archive on the final `UPLOAD` line.
-
-The steady-state sweep holds topology and work constant at 1,000 locks,
-uniform or Zipf 0.99 access, and 80, 320, or 640 total outstanding requests
-with empty critical sections. It compares optimized Mu, direct push Handoff,
-and Handoff with both peer READ and retirement GC at one, two, and four lanes.
-The four-lane tests at 320 outstanding also toggle peer READ and retirement
-GC individually. Fixed-deadline Handoff stays on one lane and uses release
-marker batches of up to 16. It compares eight and sixteen acquisitions per
-log publication, then tests leader failover with batches of up to sixteen.
-The one-lane results measure backend differences at equal lane counts.
-The multi-lane results measure scaling across keys with more leader workers.
-
-A full 16-acquisition publication uses two 128-byte inline payload WRITEs
-followed by one signaled frontier WRITE on each follower's RC QP. Takeover
-continues to recover records only through the published frontier.
-
-### Recovery stress sweep
-
-Install Matplotlib on the CloudLab controller if needed, then run the
-campaign. It performs one deploy, build, and smoke test before the sweep. The
-final `UPLOAD` line names a tar archive with plots, trial CSV, suite settings,
-manifests, and node and supervisor logs. Failed trials stay in the archive.
+A targeted follower-crash sweep runs three workloads with three repetitions
+each, after one deploy, build, and smoke test. With completion traces on, the
+runner requires each surviving client to finish work in the 500–1,000 ms
+window after the injected SIGKILL. The runner preserves the per-client counts
+and logs even if the check fails.
 
 ```bash
 python3 -c 'import matplotlib' || python3 -m pip install --user matplotlib
-python3 -u experiments/handoff_bottlenecks.py --campaign recovery \\
-    --topology experiments/topologies/apt8.json
+python3 -u experiments/handoff_bottlenecks.py --campaign recovery \
+    --recovery-scenario follower --topology experiments/topologies/apt8.json
 ```
 
-The default is 99 trials plus smoke. Pass `--repetitions 1` for 33 trials.
-The main matrix covers uniform and Zipf access over 1,000 empty-section
-locks and one hot lock with a protected WRITE. It runs no-fault controls,
-client-only, follower-only, leader-only, client then leader, leader then
-client, and closely spaced leader and client crashes. The follower test
-kills the designated standby. The witness remains available for the
-protected WRITE. Combined tests inject independent crashes with configured
-offsets. The archive records both actual SIGKILL timestamps, so the observed
-order can be checked.
+The recovery campaign with the scenario filter removed also runs no-fault
+controls, client and leader crashes, combined failures, and parameter
+sweeps. Use `--campaign peak` for the Mu and Handoff throughput matrix or
+`--campaign bottlenecks` to compare batching and replication settings.
+`--repetitions 1` gives a shorter run for any campaign.
 
-The Zipf parameter sweeps vary lease length (10, 50, 150 ms), leader crash
-time (1.5, 2, 5 s), offered load (80, 320, 640), and replication publication
-batch (8, 16). The clock-error and work bounds are held fixed at the testbed
-assumptions from the base suite.
+The final `UPLOAD` line gives the archive path. Recovery archives contain
+plots, a trial CSV, manifests, and node and supervisor logs. Throughput plots
+use 10 ms bins aligned approximately across hosts. Promotion gaps use each
+client's monotonic clock. To regenerate plots, pass the trial directories
+that contain `suite.json` to `experiments/plot_recovery.py`:
 
-- Throughput plots show 10 ms completion buckets averaged over the surviving
-  clients before and after failure. They use real-time anchors to align
-  hosts approximately. The per-client promotion gap uses a local monotonic
-  clock.
-- The history plot shows prefix recovery, marker merge and copy, quiescence,
-  server recovery time, and the worst-client promotion gap by recovered entries.
-- The parameter plot shows median throughput and worst-client acquisition p99
-  with the observed trial range, plus per-trial leader recovery and client
-  interruption times. The trials CSV includes pre- and post-fault rates
-  using fixed windows and the actual injection timestamps.
-
-The plotter can be rerun with `python3 experiments/plot_recovery.py --output plots
-results/<run-directory> ...`. Pass the directories containing `suite.json`.
+```bash
+python3 experiments/plot_recovery.py --output plots results/RUN_DIRECTORY
+```

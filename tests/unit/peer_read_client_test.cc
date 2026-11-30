@@ -471,12 +471,38 @@ struct ClientEngineTestAccess {
         require(e.markers_drained());
     }
 
+    static void test_stalled_follower_markers_do_not_block_leader() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        ClientEngine e(net, cfg);
+        auto& follower = e.replica_markers_[1];
+        follower.posted = e.marker_credit_; // No completion or error from replica 2.
+        for (size_t i = 0; i < 2 * e.marker_credit_; ++i) {
+            require(!e.marker_backpressure());
+            e.queue_replica_marker(i, make_request_id(5, i + 1));
+            posted.clear();
+            e.post_replica_markers();
+            require(posted.size() == 2 && posted[0].peer == 1 && posted[1].peer == 3);
+            e.handle(done(posted[0]));
+            e.handle(done(posted[1]));
+        }
+        require(e.markers_drained() && !e.marker_backpressure());
+        require(follower.pending.size() == e.marker_credit_ && follower.dropped == e.marker_credit_);
+        // If replica 2 later becomes leader its queue is required again.
+        e.handle(receive(message(Kind::RecoveryReady, 2)));
+        require(e.marker_backpressure() && !e.markers_drained());
+    }
+
     static void run() {
         test_empty_sections();
         test_retirement_gc();
         test_fixed_deadline_handoff();
         test_promotion_drops_old_marker_destination();
         test_marker_batch_fifo();
+        test_stalled_follower_markers_do_not_block_leader();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

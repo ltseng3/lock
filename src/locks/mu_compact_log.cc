@@ -99,6 +99,32 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
     progress_.posted(end);
 }
 
+std::optional<NodeId> MuCompactLog::isolate_stalled_follower(Clock::time_point now) {
+    if (!deadlines_) return std::nullopt;
+    for (size_t i = 0; i < followers_.size(); ++i) {
+        auto& stall = follower_stalls_[i];
+        if (!progress_.can_isolate_follower(i)) {
+            stall.reset();
+            continue;
+        }
+        const auto completed = progress_.completed_by(i);
+        if (!stall || stall->completed != completed) {
+            stall = FollowerStall{now, completed};
+            continue;
+        }
+        if (now - stall->since < follower_stall_timeout) continue;
+
+        // The other follower already has the full published prefix.
+        // The isolated QP stays closed for the rest of this leadership.
+        const auto peer = followers_[i];
+        net_.fence_peer(peer);
+        on_peer_failed(peer);
+        stall.reset();
+        return peer;
+    }
+    return std::nullopt;
+}
+
 void MuCompactLog::on_peer_failed(NodeId peer) {
     const auto found = std::find(followers_.begin(), followers_.end(), peer);
     if (!deadlines_ || found == followers_.end())

@@ -149,6 +149,11 @@ void replication_loop(Shared& s, rdma::Transport& net,
             // if no further acquisition or replication completion arrives.
             const auto now = Clock::now();
             if (now >= next_retirement_scan) {
+                if (fixed) {
+                    if (const auto isolated = log.isolate_stalled_follower(now))
+                        std::cout << "HANDOFF_FOLLOWER_ISOLATED leader=" << net.self()
+                                  << " follower=" << *isolated << std::endl;
+                }
                 publish_retirement(state.retire(read_marker, fixed ? HandoffDeadline::now() : 0, write_marker));
                 // Space complete scans apart even if a scan itself is costly.
                 next_retirement_scan = Clock::now() + kRetirementScanPeriod;

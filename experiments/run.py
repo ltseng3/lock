@@ -256,6 +256,23 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
             injection = {kind: event.result() for kind, event in events.items()}
         return injection
 
+def follower_progress(clients: list[dict], kill_ns: int) -> dict:
+    # Use full buckets starting 500 ms after injection so pre-fault samples
+    # and brief bursts at the crash boundary cannot satisfy the check.
+    start = kill_ns + 500_000_000
+    end = start + 500_000_000
+    completed = {}
+    for record in clients:
+        trace = record["completion_trace"]
+        buckets = trace["buckets"]
+        origin, width = trace["start_unix_ns"], trace["bucket_ns"]
+        first = max(0, (start - origin + width - 1) // width)
+        last = min(len(buckets), (end - origin) // width)
+        completed[str(record["node"])] = sum(buckets[first:last]) if last > first else 0
+    return {"window_start_ms": 500, "window_end_ms": 1000, "completed_by_client": completed,
+            "passed": bool(completed) and all(completed.values())}
+
+
 def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
              remote_dir: str, output_dir: pathlib.Path, smoke: bool = False) -> dict:
     name = ("smoke" if smoke else
@@ -368,6 +385,12 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
             manifest["total_completed"] = manifest["summary"]["completed"]
             manifest["aggregate_goodput_pairs_per_second"] = (
                 manifest["summary"]["aggregate_pairs_per_second"])
+            if "follower" in injection and suite.get("handoff_recovery_trace", False):
+                result = follower_progress(results, injection["follower"]["kill_unix_ns"])
+                manifest["follower_progress"] = result
+                print("FOLLOWER_PROGRESS", json.dumps(result), flush=True)
+                if not result["passed"]:
+                    raise ValueError("follower crash stalled at least one surviving client in the post-fault window")
         manifest["valid"] = True
     except Exception as exc:
         manifest["error"] = str(exc)

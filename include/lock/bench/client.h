@@ -106,7 +106,7 @@ private:
     struct ReplicaMarkers {
         std::deque<std::pair<uint64_t, RequestId>> pending;
         std::deque<uint64_t> batch_ends;
-        uint64_t posted = 0, completed = 0, posts = 0, cqes = 0;
+        uint64_t posted = 0, completed = 0, posts = 0, cqes = 0, dropped = 0;
         size_t queue_peak = 0;
         bool unavailable = false;
         void disable() {
@@ -124,6 +124,7 @@ private:
     NodeId leader() const { return replacement_ ? replacement_ : cfg_.replicas.front(); }
     bool markers_drained() const;
     bool marker_backpressure() const;
+    void queue_replica_marker(uint64_t slot, RequestId request);
     void post_replica_markers();
     bool handle_fixed_control(const rdma::Completion& event);
     void abandon_waiter(size_t slot);

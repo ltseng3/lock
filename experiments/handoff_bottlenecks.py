@@ -138,6 +138,10 @@ def main() -> int:
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery"), default="bottlenecks",
                         help="Choose a bottleneck, peak-throughput, or recovery sweep")
+    parser.add_argument("--recovery-scenario",
+                        choices=("none", "client", "follower", "leader", "client-then-leader",
+                                 "leader-then-client", "overlap"),
+                        help="Run only this scenario in the recovery campaign")
     parser.add_argument("--ssh-user")
     parser.add_argument("--identity")
     parser.add_argument("--skip-setup", action="store_true",
@@ -146,6 +150,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("--repetitions must be at least one")
+    if args.recovery_scenario and args.campaign != "recovery":
+        parser.error("--recovery-scenario requires --campaign recovery")
     command = [sys.executable, "-u", "experiments/run.py",
                "--topology", str(args.topology.resolve())]
     for option in ("ssh_user", "identity"):
@@ -157,7 +163,10 @@ def main() -> int:
         topo = Topology.load(args.topology)
         if len(topo.replicas) != 3 or len(topo.clients) != 5:
             parser.error("the recovery study requires three replicas and five clients")
-        selected = recovery_suites(args.repetitions, topo.clients[-1])
+        selected = (
+            (name, suite) for name, suite in recovery_suites(args.repetitions, topo.clients[-1])
+            if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
+        )
         if not args.dry_run:
             try:
                 import matplotlib

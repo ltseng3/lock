@@ -4,6 +4,8 @@
 #include "lock/locks/replicated_log.h"
 #include "lock/locks/replication_progress.h"
 #include "lock/rdma/transport.h"
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -16,7 +18,9 @@ namespace lock {
 // state are distinct prefixes; only next_committed exposes ordered commands.
 class MuCompactLog {
 public:
+    using Clock = std::chrono::steady_clock;
     static constexpr size_t max_batch = 16;
+    static constexpr auto follower_stall_timeout = std::chrono::milliseconds(50);
     MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
                  size_t window, size_t capacity_limit = 0,
                  size_t lane = 0, size_t lane_count = 1,
@@ -25,6 +29,7 @@ public:
     // Zero means backpressure from the commit ring or a follower SQ.
     size_t available() const;
     void append_batch(std::span<const Message> mutations);
+    std::optional<NodeId> isolate_stalled_follower(Clock::time_point now);
     void on_peer_failed(NodeId peer);
     void on_write_complete(NodeId peer, WorkId work_id);
     std::optional<Committed> next_committed();
@@ -44,5 +49,10 @@ private:
     uint64_t applied_ = 0;
     bool deadlines_;
     std::vector<bool> failed_;
+    struct FollowerStall {
+        Clock::time_point since;
+        uint64_t completed;
+    };
+    std::array<std::optional<FollowerStall>, 2> follower_stalls_;
 };
 } // namespace lock

@@ -5,15 +5,30 @@
 namespace lock {
 bool ClientEngine::markers_drained() const {
     if (!cfg_.deadline.enabled()) return markers_posted_ == markers_completed_;
-    for (const auto& p : replica_markers_)
-        if (!p.pending.empty() || p.posted != p.completed) return false;
+    const auto& primary = replica_markers_[replacement_ ? 1 : 0];
+    if (!primary.pending.empty() || primary.posted != primary.completed) return false;
     return std::all_of(handoffs_pending_.begin(), handoffs_pending_.end(),
                        [](size_t pending) { return pending == 0; });
 }
 
 bool ClientEngine::marker_backpressure() const {
-    return std::any_of(replica_markers_.begin(), replica_markers_.end(),
-                       [&](const auto& p) { return p.pending.size() >= marker_credit_; });
+    return replica_markers_[replacement_ ? 1 : 0].pending.size() >= marker_credit_;
+}
+
+void ClientEngine::queue_replica_marker(uint64_t slot, RequestId request) {
+    const size_t leader_index = replacement_ ? 1 : 0;
+    for (size_t i = 0; i < replica_markers_.size(); ++i) {
+        auto& replica = replica_markers_[i];
+        if (replica.unavailable) continue;
+        // The leader consumes these markers for retirement. Follower copies
+        // speed up takeover, which can also resolve a slot by its deadline.
+        if (i != leader_index && replica.pending.size() >= marker_credit_) {
+            ++replica.dropped;
+            continue;
+        }
+        replica.pending.emplace_back(slot, request);
+        replica.queue_peak = std::max(replica.queue_peak, replica.pending.size());
+    }
 }
 
 void ClientEngine::post_replica_markers() {

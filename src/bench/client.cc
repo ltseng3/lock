@@ -240,11 +240,7 @@ void ClientEngine::publish_retirement(size_t slot) {
         }
         if (!op.leader_retired && !(replacement_ && op.log_slot < recovery_prefix_))
             retired_.emplace(request, record);
-        for (auto& markers : replica_markers_) {
-            if (markers.unavailable) continue;
-            markers.pending.emplace_back(op.log_slot, request);
-            markers.queue_peak = std::max(markers.queue_peak, markers.pending.size());
-        }
+        queue_replica_marker(op.log_slot, request);
         complete(slot);
         deliver_handoff(request, record);
         return;
@@ -684,9 +680,8 @@ void ClientEngine::run() {
             retired_.empty() && awaited_.empty() && read_receipts_.empty() &&
             empty_sections_.empty() &&
             !stop_sent_) {
-            // Every read winner has consumed its normal HANDOFF, all local
-            // DMA has completed, and all retirements have been reclaimed.
-            // Keep the registered region alive until the all-client barrier.
+            // Required writes, handoffs, and retirements have drained.
+            // Fixed-deadline follower markers may still be in flight.
             send_to_leader(message(Kind::Stop, cfg_.self));
             if (!cfg_.deadline.enabled() || !net_.peer_failed(leader()))
                 stop_sent_ = leader();
@@ -745,7 +740,8 @@ void ClientEngine::print_result() {
         const auto& p = replica_markers_[i];
         std::cout << (i ? "," : "") << "{\"node\":" << cfg_.replicas[i]
                   << ",\"writes\":" << p.posted << ",\"posts\":" << p.posts
-                  << ",\"cqes\":" << p.cqes << ",\"queue_peak\":" << p.queue_peak << "}";
+                  << ",\"cqes\":" << p.cqes << ",\"queue_peak\":" << p.queue_peak
+                  << ",\"dropped\":" << p.dropped << "}";
     }
     std::cout << "]";
     if (!trace_buckets_.empty()) {

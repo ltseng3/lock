@@ -9,7 +9,7 @@
 #include <vector>
 
 namespace lock {
-// Failure-free RC replication progress for ONE lane. A prefix is exclusive:
+// RC replication progress for one lane. A prefix is exclusive:
 // prefix=N means all local slots [0,N) have completed on that follower.
 // Every posted batch is signaled; a CQE identifies the end of that batch.
 // No state here is durable election/recovery metadata.
@@ -30,8 +30,8 @@ public:
             if (!failed_[i] && followers_[i].pending() >= batch_limit_) return false;
         return true;
     }
-    // Call after a batch is successfully posted to every follower.
-    // Partial posting is fatal; callers must not retry or publish a commit.
+    // Call after a batch is posted to every live follower. Callers must
+    // either mark a failed follower before posting the batch here or abort.
     void posted(uint64_t end) {
         if (end <= posted_ || !can_post())
             throw std::runtime_error("invalid replication batch end or credit");
@@ -57,6 +57,16 @@ public:
             followers_.size() / 2)
             throw std::runtime_error("replication lost its quorum");
     }
+    // With three replicas, a full follower can be excluded only if the
+    // other live follower has completed the entire posted prefix.
+    bool can_isolate_follower(size_t index) const {
+        if (followers_.size() != 2 || failed_.at(index) ||
+            followers_.at(index).pending() < batch_limit_)
+            return false;
+        const size_t other = 1 - index;
+        return !failed_[other] && followers_[other].completed() == posted_;
+    }
+    uint64_t completed_by(size_t index) const { return followers_.at(index).completed(); }
     uint64_t committed() const { return committed_; }
     uint64_t posted() const { return posted_; }
 private:

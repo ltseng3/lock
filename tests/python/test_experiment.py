@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "experiments"))
 from cluster import Remote, Topology
 from unittest import mock
 import tempfile
-from run import cases, process_command, validate_fixed_handoff, wait_for
+from run import cases, follower_progress, process_command, validate_fixed_handoff, wait_for
 from handoff_bottlenecks import recovery_suites
 
 class TestExperiment(unittest.TestCase):
@@ -31,6 +31,19 @@ class TestExperiment(unittest.TestCase):
                     TimeoutError, r"ssh node 1 CMake build timed out after 30s\nconfigure"):
                 Remote("test-user").command(node, "cmake", operation="CMake build")
         self.assertEqual(run.call_args.kwargs["timeout"], 30)
+
+    def test_follower_progress_requires_post_fault_work(self):
+        def trace(node, completed):
+            return {"node": node, "completion_trace": {
+                "start_unix_ns": 1_000_000_000, "bucket_ns": 10_000_000,
+                "buckets": [100] * 100 + [completed] * 100,
+            }}
+
+        clients = [trace(4, 10), trace(5, 0)]
+        result = follower_progress(clients, 2_000_000_000)
+        self.assertEqual(result["completed_by_client"], {"4": 500, "5": 0})
+        self.assertFalse(result["passed"])
+        self.assertTrue(follower_progress([trace(4, 10), trace(5, 5)], 2_000_000_000)["passed"])
 
     def test_recovery_campaign_configs_and_trace_flags(self):
         suites = dict(recovery_suites(1, 8))

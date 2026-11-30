@@ -24,6 +24,7 @@ struct Send {
 };
 std::vector<Write> writes;
 std::vector<Send> sends;
+std::vector<NodeId> fenced;
 void require(bool condition) {
     if (!condition) throw std::runtime_error("leader batch regression failed");
 }
@@ -41,7 +42,7 @@ struct Transport::Impl {
     Config cfg;
     std::vector<uint64_t> words;
     explicit Impl(Config c) : cfg(std::move(c)),
-        words((kLogOffset + 4096) / sizeof(uint64_t)) {}
+        words((kLogOffset + 16 * 1024) / sizeof(uint64_t)) {}
 };
 Transport::Transport(Config c) : impl_(std::make_unique<Impl>(std::move(c))) {}
 Transport::~Transport() = default;
@@ -52,6 +53,7 @@ void* Transport::at(size_t offset, size_t length) {
     return reinterpret_cast<char*>(impl_->words.data()) + offset;
 }
 bool Transport::peer_failed(NodeId) const { return false; }
+void Transport::fence_peer(NodeId peer) { fenced.push_back(peer); }
 size_t Transport::memory_bytes() const { return impl_->cfg.memory_bytes; }
 size_t Transport::remote_memory_bytes(NodeId) const { return memory_bytes(); }
 NodeId Transport::self() const { return impl_->cfg.self; }
@@ -184,6 +186,47 @@ void test_fixed_deadline_log(rdma::Transport& net) {
     require(deadline.can_post());
 }
 
+void test_stalled_follower_isolation(rdma::Transport& net) {
+    fenced.clear();
+    MuCompactLog log(net, {1, 2, 3}, 256, 512, 0, 1, true);
+    auto append = [&](uint64_t index) {
+        auto item = acquire(index);
+        item.deadline_ns = 5'000'000;
+        log.append_batch({&item, 1});
+    };
+    for (uint64_t end = 1; end <= 256; ++end) append(end);
+    const auto start = MuCompactLog::Clock::time_point{};
+    const auto timeout = MuCompactLog::follower_stall_timeout;
+    // Exclusion is impossible while the surviving follower has no published copy.
+    require(!log.isolate_stalled_follower(start));
+    require(!log.isolate_stalled_follower(start + 2 * timeout));
+    for (uint64_t end = 1; end <= 256; ++end) {
+        log.on_write_complete(3, end);
+        require(log.next_committed().has_value());
+    }
+    const auto armed = start + 2 * timeout;
+    require(log.available() == 0 && !log.isolate_stalled_follower(armed));
+
+    // A late CQE is progress and resets the grace period.
+    log.on_write_complete(2, 1);
+    append(257);
+    log.on_write_complete(3, 257);
+    require(log.next_committed().has_value());
+    const auto rearmed = armed + timeout;
+    require(!log.isolate_stalled_follower(rearmed));
+    require(!log.isolate_stalled_follower(rearmed + timeout / 2));
+    require(log.isolate_stalled_follower(rearmed + timeout) == 2);
+    require(fenced == std::vector<NodeId>({2}));
+    require(log.available() > 0);
+    const auto previous = writes.size();
+    append(258);
+    require(writes.size() == previous + 2 && writes.back().peer == 3);
+    require(!log.next_committed());
+    log.on_write_complete(3, 258);
+    require(log.next_committed().has_value());
+    rejected([&] { log.on_peer_failed(3); });
+}
+
 void test_expired_middle_request() {
     const HandoffDeadline time{100, 2, 3, 0};
     require(time.can_start(94, 100) && !time.can_start(95, 100));
@@ -268,6 +311,7 @@ int main() {
     test_progress();
     test_log(net);
     test_fixed_deadline_log(net);
+    test_stalled_follower_isolation(net);
     test_expired_middle_request();
     test_gc_responses(net);
     test_responses(net);

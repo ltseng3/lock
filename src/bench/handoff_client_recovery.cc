@@ -18,6 +18,7 @@ bool ClientEngine::marker_backpressure() const {
 void ClientEngine::queue_replica_marker(uint64_t slot, RequestId request) {
     const size_t leader_index = replacement_ ? 1 : 0;
     for (size_t i = 0; i < replica_markers_.size(); ++i) {
+        if (cfg_.leader_only_markers && i != leader_index) continue;
         auto& replica = replica_markers_[i];
         if (replica.unavailable) continue;
         // The leader consumes these markers for retirement. Follower copies

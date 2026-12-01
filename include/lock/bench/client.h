@@ -32,6 +32,7 @@ struct ClientConfig {
     bool handoff_gc = false;
     HandoffDeadline deadline;
     size_t marker_batch = 1;
+    bool leader_only_markers = false;
     bool recovery_trace = false;
 };
 class ClientEngine {

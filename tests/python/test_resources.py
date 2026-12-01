@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
 from cluster import Topology
-from handoff_bottlenecks import fixed_lane_suites, resource_suites
+from handoff_bottlenecks import fixed_lane_suites, lane_comparison_suites, resource_suites, write_client_subset
 from plot_resources import collect_rows, export_replication_batches, measurement_window, resource_rates
 from resource_poll import PORT_COUNTERS, SECOND, cpu_stat, port_directory
 from run import cases, process_command, validate_fixed_handoff, validate_resource_modes
@@ -58,6 +58,31 @@ class TestResourcePolling(unittest.TestCase):
             case = next(cases(suite))
             self.assertIn(f"--mu-lanes={lane_count}", process_command(topo, topo.by_id(5), suite, case))
             self.assertIn("--memory-mib=1024", process_command(topo, topo.by_id(1), suite, case))
+
+    def test_lane_comparison_keeps_loads_and_marker_targets_matched(self):
+        source = ROOT / "experiments/topologies/apt13.json"
+        full = Topology.load(source)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "topology.json"
+            write_client_subset(path, source, 5)
+            subset = Topology.load(path)
+        self.assertEqual(subset.clients, full.clients[:5])
+        self.assertEqual(subset.nodes, full.nodes[:8])
+        for topo in (subset, full):
+            suites = dict(lane_comparison_suites(2, len(topo.clients), 1000, None))
+            for name, suite in suites.items():
+                validate_fixed_handoff(topo, suite)
+                validate_resource_modes(suite)
+                loads = [4 * load * len(topo.clients) for load in suite["outstanding"]]
+                self.assertEqual(loads, [640] if name.endswith("-diagnostics") else [80, 320, 640, 1280])
+            suite = suites["fixed-leader-markers-4l"]
+            client = topo.by_id(topo.clients[0])
+            self.assertIn("--handoff-release-markers=leader", process_command(topo, client, suite, next(cases(suite))))
+            server = topo.by_id(topo.replicas[0])
+            self.assertNotIn("--handoff-release-markers=leader", process_command(topo, server, suite, next(cases(suite))))
+            bad = dict(suite, fixed_handoff=dict(suite["fixed_handoff"], release_markers="typo"))
+            with self.assertRaisesRegex(ValueError, "release_markers"):
+                validate_fixed_handoff(topo, bad)
 
     def test_proc_stat_handles_parentheses_in_name(self):
         with tempfile.TemporaryDirectory() as directory:

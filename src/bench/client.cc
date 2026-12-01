@@ -714,6 +714,7 @@ void ClientEngine::print_result() {
               << ",\"completed_after_promotion\":" << completed_after_promotion_
               << ",\"promotion_gap_ns\":" << promotion_gap_ns_
               << ",\"marker_batch\":" << cfg_.marker_batch
+              << ",\"release_markers\":\"" << (cfg_.leader_only_markers ? "leader" : "all") << "\""
               << ",\"marker_backpressure_loops\":" << marker_stalls_
               << ",\"completed\":" << completed_
               << ",\"latency_samples\":" << latency_samples_.size()

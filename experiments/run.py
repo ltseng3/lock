@@ -111,6 +111,8 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("fixed Handoff lease must exceed twice the clock error plus the work bound")
     if config.get("policy", "push") not in ("push", "leader"):
         raise ValueError("fixed Handoff policy must be push or leader")
+    if config.get("release_markers", "all") not in ("all", "leader"):
+        raise ValueError("fixed Handoff release_markers must be all or leader")
     for key in ("leader_crash_ms", "client_crash_ms", "follower_crash_ms"):
         delay = config.get(key)
         if delay is not None and (type(delay) is not int or
@@ -167,6 +169,7 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
         if node.role == "client":
             common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
+            common.append(arg("handoff-release-markers", fixed.get("release_markers", "all")))
             if suite.get("handoff_recovery_trace", False):
                 common.append(arg("handoff-recovery-trace", 1))
     common += [
@@ -447,6 +450,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     raise ValueError(f"node {node_id} did not emit exactly one RESULT")
                 record = json.loads(found[0])
                 if (record.get("marker_batch", 1) != suite.get("handoff_marker_batch", 1) or
+                    record.get("release_markers", "all") != fixed.get("release_markers", "all") or
                     record.get("node") != node_id or
                     record.get("backend") != case["backend"] or
                     record.get("workers") != case.get("workers", 1) or

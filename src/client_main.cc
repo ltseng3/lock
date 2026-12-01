@@ -62,6 +62,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("peer READ is only supported by handoff");
         cfg.deadline = lock::handoff_deadline_options(opt);
         cfg.marker_batch = opt.number("handoff-marker-batch", 1);
+        const auto marker_target = opt.get("handoff-release-markers", "all");
+        if (marker_target != "all" && (marker_target != "leader" || !cfg.deadline.enabled()))
+            throw std::invalid_argument("handoff-release-markers must be all or leader (fixed-deadline only)");
+        cfg.leader_only_markers = marker_target == "leader";
         cfg.recovery_trace = opt.number("handoff-recovery-trace", 0) != 0;
         if (cfg.deadline.enabled()) {
             if (cfg.backend != lock::Backend::Handoff || cfg.replicas.size() != 3 ||

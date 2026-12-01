@@ -44,6 +44,9 @@ a fixed-deadline mode with three replicas and independent replication lanes.
    best-effort marker queue. The current leader's marker queue controls
    client backpressure and shutdown draining. Batching reduces posting
    calls and completion entries without waiting for a batch to fill.
+   The optional `fixed_handoff.release_markers: "leader"` sends client
+   markers only to the current leader. The replacement then resolves
+   missing markers by deadline, which can increase the takeover wait.
 
 The leader advances each key's resolved prefix as matching markers arrive.
 After `now - clock_error >= deadline`, it may create a marker for an expired
@@ -156,6 +159,18 @@ still concentrate on one lane. `replication-batches.csv` reports entries per
 publication from the profiled runs. The sweep uses a 1 GiB memory region per
 replica to leave room for the append-only log. For a follower-crash check,
 run the same recovery command with `--recovery-scenario follower`.
+
+On the 13-node topology, use `--campaign lane-compare --compare-clients 5`
+or `--compare-clients 10` to run a matched comparison on the same replicas.
+Both groups sweep 80, 320, 640, and 1,280 outstanding requests with uniform
+and Zipf 0.99 workloads. They compare legacy push, fixed-deadline push, and
+fixed-deadline push with leader-only release markers at two and four lanes.
+The sweep also tries legacy retirement GC with its 512-entry window and an
+eight-record publication limit for leader-only markers at four lanes.
+Goodput and p99 plots use the uninstrumented trials. Separate four-lane
+diagnostic trials at 640 outstanding collect CPU, network, and batch data.
+Use `--recovery-release-markers leader` with the recovery campaign to
+measure the failover tradeoff.
 
 The final `UPLOAD` line gives the archive path. Recovery archives contain
 plots, a trial CSV, manifests, and node and supervisor logs. Throughput plots

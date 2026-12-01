@@ -520,6 +520,28 @@ struct ClientEngineTestAccess {
         require(e.marker_backpressure() && !e.markers_drained());
     }
 
+    static void test_leader_only_markers_follow_promotion() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        cfg.leader_only_markers = true;
+        ClientEngine e(net, cfg);
+        auto check_destination = [&](NodeId expected, size_t slot) {
+            posted.clear();
+            e.queue_replica_marker(slot, make_request_id(5, slot + 1));
+            e.post_replica_markers();
+            require(posted.size() == 1 && posted[0].peer == expected);
+            e.handle(done(posted[0]));
+            require(e.markers_drained());
+        };
+        check_destination(1, 0);
+        e.handle(receive(message(Kind::RecoveryReady, 2)));
+        check_destination(2, 1);
+        require(e.replica_markers_[2].posted == 0);
+    }
+
     static void run() {
         test_empty_sections();
         test_retirement_gc();
@@ -528,6 +550,7 @@ struct ClientEngineTestAccess {
         test_multilane_promotion_waits_for_all_boundaries();
         test_marker_batch_fifo();
         test_stalled_follower_markers_do_not_block_leader();
+        test_leader_only_markers_follow_promotion();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

@@ -142,6 +142,35 @@ def fixed_lane_suites(repetitions: int, interval_ms: int, cpu: int | None):
             resource_poll_ms=interval_ms, resource_cpu=cpu)
 
 
+def lane_comparison_suites(repetitions: int, client_count: int, interval_ms: int, cpu: int | None):
+    fixed = next(suite for name, suite in peak_suites(repetitions) if name == "fixed-publication-16")
+    fixed = dict(fixed, outstanding=[load // (4 * client_count) for load in (80, 320, 640, 1280)],
+                 duration_seconds=4, server_memory_mib=1024, latency_sample_capacity=12_000_000,
+                 resource_modes=["off"])
+    legacy = {key: value for key, value in fixed.items()
+              if key not in ("fixed_handoff", "handoff_marker_batch")}
+    leader_only = dict(fixed, fixed_handoff=dict(fixed["fixed_handoff"], release_markers="leader"))
+    matched = (("legacy-push", legacy), ("fixed-all-markers", fixed), ("fixed-leader-markers", leader_only))
+    for lanes in (2, 4):
+        for name, suite in matched:
+            yield f"{name}-{lanes}l", dict(suite, mu_lanes=lanes)
+
+    yield "legacy-gc-4l", dict(legacy, mu_lanes=4, handoff_inflight_window=512, handoff_gc=True)
+    yield "fixed-leader-markers-batch8-4l", dict(leader_only, mu_lanes=4, replication_batch=8)
+    for name, suite in matched:
+        yield f"{name}-4l-diagnostics", dict(
+            suite, mu_lanes=4, distributions=["uniform"], outstanding=[640 // (4 * client_count)],
+            repetitions=1, resource_modes=["poll", "profile"], resource_poll_ms=interval_ms, resource_cpu=cpu)
+
+
+def write_client_subset(path: Path, source: Path, count: int) -> None:
+    topology = json.loads(source.read_text())
+    topology["clients"] = topology["clients"][:count]
+    active = set(topology["replicas"] + topology["clients"])
+    topology["nodes"] = [node for node in topology["nodes"] if node["id"] in active]
+    path.write_text(json.dumps(topology, indent=2) + "\n")
+
+
 def run_one(argv: list[str], log: Path, runs: set[Path]) -> bool:
     with log.open("w", encoding="utf-8") as output, subprocess.Popen(
         argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -173,7 +202,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, default=ROOT / "experiments/topologies/apt8.json")
     parser.add_argument("--repetitions", type=int, default=3)
-    parser.add_argument("--campaign", choices=("bottlenecks", "peak", "recovery", "resources", "fixed-lanes"),
+    parser.add_argument("--campaign",
+                        choices=("bottlenecks", "peak", "recovery", "resources", "fixed-lanes", "lane-compare"),
                         default="bottlenecks", help="Choose the experiment sweep")
     parser.add_argument("--recovery-scenario",
                         choices=("none", "client", "follower", "leader", "client-then-leader",
@@ -181,6 +211,10 @@ def main() -> int:
                         help="Run only this scenario in the recovery campaign")
     parser.add_argument("--recovery-lanes", type=int, choices=(1, 2, 4),
                         help="Replication lanes for the recovery campaign (default 1)")
+    parser.add_argument("--recovery-release-markers", choices=("all", "leader"),
+                        help="Release marker targets for the recovery campaign (default all)")
+    parser.add_argument("--compare-clients", type=int, choices=(5, 10),
+                        help="Use the first 5 or 10 clients from the topology for lane-compare")
     parser.add_argument("--resource-quick", action="store_true",
                         help="Only fixed-deadline Handoff, uniform, at low and high load")
     parser.add_argument("--resource-poll-ms", type=int,
@@ -195,15 +229,17 @@ def main() -> int:
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("--repetitions must be at least one")
-    if (args.recovery_scenario or args.recovery_lanes) and args.campaign != "recovery":
+    if (args.recovery_scenario or args.recovery_lanes or args.recovery_release_markers) and args.campaign != "recovery":
         parser.error("recovery options require --campaign recovery")
-    resource_campaign = args.campaign in ("resources", "fixed-lanes")
+    if args.compare_clients and args.campaign != "lane-compare":
+        parser.error("--compare-clients requires --campaign lane-compare")
+    resource_campaign = args.campaign in ("resources", "fixed-lanes", "lane-compare")
     if args.resource_quick and args.campaign != "resources":
         parser.error("--resource-quick requires --campaign resources")
     if not resource_campaign and (args.resource_poll_ms is not None or args.resource_cpu is not None):
-        parser.error("polling options require --campaign resources or fixed-lanes")
-    command = [sys.executable, "-u", "experiments/run.py",
-               "--topology", str(args.topology.resolve())]
+        parser.error("polling options require --campaign resources, fixed-lanes, or lane-compare")
+    topology_path = args.topology.resolve()
+    command = [sys.executable, "-u", "experiments/run.py"]
     for option in ("ssh_user", "identity"):
         if value := getattr(args, option):
             command.extend(("--" + option.replace("_", "-"), value))
@@ -219,6 +255,13 @@ def main() -> int:
                 parser.error("resource interval must be 250..2000 ms and optional CPU ID must be nonnegative")
             if args.campaign == "fixed-lanes":
                 selected = fixed_lane_suites(args.repetitions, interval, args.resource_cpu)
+            elif args.campaign == "lane-compare":
+                compare_clients = args.compare_clients or len(topo.clients)
+                if compare_clients not in (5, 10) or compare_clients > len(topo.clients):
+                    parser.error("lane-compare requires 5 or 10 available clients")
+                if topo.controller_node_id not in (*topo.replicas, *topo.clients[:compare_clients]):
+                    parser.error("the selected topology must retain the controller")
+                selected = lane_comparison_suites(args.repetitions, compare_clients, interval, args.resource_cpu)
             else:
                 selected = resource_suites(args.repetitions, interval, args.resource_cpu, args.resource_quick)
         else:
@@ -230,7 +273,8 @@ def main() -> int:
                 # Longer multi-lane trials need room for the larger published history.
                 settings["server_memory_mib"] = 1024
             selected = (
-                (name, dict(suite, **settings))
+                (name, dict(suite, **settings, fixed_handoff=dict(
+                    suite["fixed_handoff"], release_markers=args.recovery_release_markers or "all")))
                 for name, suite in recovery_suites(args.repetitions, topo.clients[-1], len(topo.clients))
                 if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
             )
@@ -245,6 +289,10 @@ def main() -> int:
     failed = []
     plot_python = None
     try:
+        if args.campaign == "lane-compare" and compare_clients < len(topo.clients):
+            topology_path = output / "topology.json"
+            write_client_subset(topology_path, args.topology, compare_clients)
+        command.extend(("--topology", str(topology_path)))
         if (args.campaign == "recovery" or resource_campaign) and not args.dry_run:
             try:
                 print("DEPENDENCIES controller plots started", flush=True)

@@ -19,7 +19,7 @@ struct Peer {
     NodeId id;
     std::string ip;
 };
-enum class CompletionKind { Receive, Send, Write, CompareSwap, Read, PeerFailed };
+enum class CompletionKind { Receive, Send, Write, CompareSwap, Read, PeerFailed, FetchAdd };
 struct Completion {
     CompletionKind kind;
     NodeId peer;
@@ -108,6 +108,13 @@ public:
                    WorkId work_id);
     void compare_swap(NodeId peer, uint64_t* result, size_t remote_offset,
                       uint64_t expected, uint64_t desired, WorkId work_id);
+    void fetch_add(NodeId peer, uint64_t* result, size_t remote_offset,
+                   uint64_t increment, WorkId work_id);
+    // Post both WRs together. The signaled READ retires the FAA and the
+    // speculative read; the caller must validate the prefetched contents.
+    void fetch_add_read(NodeId peer, uint64_t* result, size_t remote_offset,
+                        uint64_t increment, std::span<uint64_t> prefetched,
+                        size_t read_offset, WorkId work_id);
     // Reuse the caller's completion storage on the hot path.
     void poll_into(std::vector<Completion>& out, int batch = 64);
     void poll_replication_into(std::vector<Completion>& out, int batch = 64,

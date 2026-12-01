@@ -804,6 +804,27 @@ struct ClientEngineTestAccess {
         }
     }
 
+    static void test_empty_handoff_cohort() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        auto cfg = reader_cohort_config(4);
+        cfg.critical_section_ops = 0;
+        cfg.handoff_read_percent = 0;
+        ClientEngine engine(net, cfg);
+        start_read_measurement(engine);
+        for (size_t slot = 0; slot < 4; ++slot) engine.submit(slot);
+        const auto owner = engine.ops_[0].request;
+        engine.handle(receive(reader_order(engine, 0)));
+        require(engine.replica_markers_[0].pending.empty());
+        engine.finish_empty_sections();
+        require(posted.size() == 1 && message_kind(posted.front().message) == Kind::Acquire);
+        require(engine.replica_markers_[0].pending.size() == 1 &&
+                engine.replica_markers_[0].pending.front() == std::pair<uint64_t, RequestId>{4, owner});
+        require(engine.completed_ == 4 && engine.borrowed_pairs_ == 3 &&
+                engine.borrowed_reads_ == 0 && engine.protected_reads_ == 0);
+        require(engine.requests_.empty() && !engine.local_waiting_ && engine.awaited_.empty());
+    }
+
     static void run() {
         test_cas_shard_local_address();
         test_empty_sections();
@@ -819,6 +840,7 @@ struct ClientEngineTestAccess {
         test_reader_cohort_cap_and_writer_fifo();
         test_reader_cohort_admission_closes();
         test_reader_cohort_takeover_preserves_local_waiters();
+        test_empty_handoff_cohort();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

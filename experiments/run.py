@@ -115,8 +115,8 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("handoff_local_cohort_max must be an integer in 0..16")
     if read_percent and (config is None or suite.get("critical_section_ops", 1) != 1):
         raise ValueError("protected reads require fixed Handoff and critical_section_ops=1")
-    if cohort_max and not read_percent:
-        raise ValueError("Handoff local cohorts require a nonzero read percentage")
+    if cohort_max and (config is None or (suite.get("critical_section_ops", 1) != 0 and not read_percent)):
+        raise ValueError("Handoff local cohorts require fixed deadlines and an empty or read workload")
     marker_batch = suite.get("handoff_marker_batch", 1)
     if type(marker_batch) is not int or not 1 <= marker_batch <= 16:
         raise ValueError("handoff_marker_batch must be an integer in 1..16")
@@ -544,12 +544,15 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 read_percent = case.get("handoff_read_percent", 0)
                 cohort_max = case.get("handoff_local_cohort_max", 0)
                 reads = record.get("protected_reads", 0)
-                borrowed = record.get("borrowed_reads", 0)
+                borrowed_reads = record.get("borrowed_reads", 0)
+                borrowed_pairs = record.get("borrowed_pairs", borrowed_reads)
                 if (record.get("handoff_read_percent", 0) != read_percent or
                         record.get("handoff_local_cohort_max", 0) != cohort_max or
-                        type(reads) is not int or type(borrowed) is not int or
-                        not 0 <= borrowed <= reads <= record["completed"] or
-                        (cohort_max <= 1 and borrowed != 0) or
+                        any(type(value) is not int for value in (reads, borrowed_reads, borrowed_pairs)) or
+                        not 0 <= borrowed_reads <= reads <= record["completed"] or
+                        not borrowed_reads <= borrowed_pairs <= record["completed"] or
+                        (case["critical_section_ops"] and borrowed_pairs != borrowed_reads) or
+                        (cohort_max <= 1 and borrowed_pairs != 0) or
                         (read_percent == 0 and reads != 0) or
                         (read_percent == 100 and reads != record["completed"])):
                     raise ValueError(f"invalid Handoff read or cohort accounting from node {node_id}")

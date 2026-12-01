@@ -94,7 +94,7 @@ private:
     };
     struct LocalCohort {
         size_t owner = kNoSlot;
-        size_t reader = kNoSlot;
+        size_t borrower = kNoSlot;
         size_t head = kNoSlot;
         size_t tail = kNoSlot;
         size_t borrowed = 0;
@@ -111,6 +111,7 @@ private:
     size_t local_waiting_ = 0;
     size_t protected_reads_ = 0;
     size_t borrowed_reads_ = 0;
+    size_t borrowed_pairs_ = 0;
     // Empty sections complete synchronously in the event loop, after the
     // current receive/CQE handler returns. Local handoffs can append more
     // ready slots; the iterative drain prevents recursive release chains.

@@ -39,7 +39,7 @@ if(LOCK_WITH_RDMA)
     target_link_libraries(lock_rdma PUBLIC lock_core ${VERBS_LIBRARY})
     target_compile_options(lock_rdma PRIVATE -Wall -Wextra -Wpedantic)
     add_library(lock_bench STATIC src/bench/client.cc src/bench/handoff_client_recovery.cc
-                src/bench/handoff_reader_cohort.cc)
+                src/bench/handoff_client_cohort.cc)
     target_link_libraries(lock_bench PUBLIC lock_rdma)
     add_executable(lock_client src/client_main.cc)
     target_link_libraries(lock_client PRIVATE lock_bench)
@@ -76,7 +76,7 @@ if(LOCK_BUILD_TESTS)
   # Compile the actual client engine with a deterministic fake transport.
   add_executable(lock_peer_read_client_test tests/unit/peer_read_client_test.cc
                  src/bench/client.cc src/bench/handoff_client_recovery.cc
-                 src/bench/handoff_reader_cohort.cc)
+                 src/bench/handoff_client_cohort.cc)
   target_link_libraries(lock_peer_read_client_test PRIVATE lock_core)
   add_test(NAME peer_read_client COMMAND lock_peer_read_client_test)
   add_executable(lock_fixed_handoff_recovery_test tests/unit/fixed_handoff_recovery_test.cc

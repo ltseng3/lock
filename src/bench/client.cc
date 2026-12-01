@@ -47,8 +47,10 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
     if (cfg_.handoff_read_percent &&
         (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() || !cfg_.critical_section_ops))
         throw std::invalid_argument("protected reads require fixed-deadline Handoff and critical-section-ops=1");
-    if (cfg_.handoff_local_cohort_max && !cfg_.handoff_read_percent)
-        throw std::invalid_argument("Handoff local cohorts require a nonzero read percentage");
+    if (cfg_.handoff_local_cohort_max &&
+        (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() ||
+         (cfg_.critical_section_ops && !cfg_.handoff_read_percent)))
+        throw std::invalid_argument("Handoff local cohorts require fixed deadlines and an empty or read workload");
     if (!cfg_.lock_count || cfg_.lock_count > kMaxBenchmarkLocks)
         throw std::invalid_argument("locks must be 1..10000");
     if (cfg_.handoff_local_cohort_max)
@@ -233,6 +235,7 @@ void ClientEngine::complete(size_t slot) {
     if (!op.skipped && op.begun >= measurement_begin_ && now <= measurement_end_) {
         latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
         ++completed_;
+        if (!op.request) ++borrowed_pairs_;
         if (op.read_only) {
             ++protected_reads_;
             if (!op.request) ++borrowed_reads_;
@@ -781,6 +784,7 @@ void ClientEngine::print_result() {
               << ",\"handoff_local_cohort_max\":" << cfg_.handoff_local_cohort_max
               << ",\"protected_reads\":" << protected_reads_
               << ",\"borrowed_reads\":" << borrowed_reads_
+              << ",\"borrowed_pairs\":" << borrowed_pairs_
               << ",\"handoff_gc\":" << (cfg_.handoff_gc ? 1 : 0)
               << ",\"batch_release_acks\":" << (cfg_.batch_release_acks ? 1 : 0)
               << ",\"gc_next_reclaimed\":" << gc_next_reclaimed_

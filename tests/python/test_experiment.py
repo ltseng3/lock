@@ -32,6 +32,12 @@ class TestExperiment(unittest.TestCase):
         for flag in ("--handoff-read-percent=90", "--handoff-local-cohort-max=4"):
             self.assertIn(flag, client)
             self.assertNotIn(flag, replica)
+        empty = dict(suite, critical_section_ops=0, handoff_read_percent=0)
+        validate_fixed_handoff(self.topo, empty)
+        client = process_command(self.topo, self.topo.by_id(4), empty, next(cases(empty)))
+        self.assertIn("--critical-section-ops=0", client)
+        self.assertIn("--handoff-read-percent=0", client)
+        self.assertIn("--handoff-local-cohort-max=4", client)
         for overrides in ({"handoff_read_percent": 101}, {"handoff_local_cohort_max": True},
                           {"fixed_handoff": None}, {"critical_section_ops": 0},
                           {"handoff_read_percent": 0}, {"handoff_local_cohort_max": 17}):

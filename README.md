@@ -88,16 +88,16 @@ Two optional fixed-deadline settings can be enabled independently in
   client continuation state. Recovery still uses release markers and
   deadlines.
 
-### Local reader cohorts
+### Local cohorts
 
 A fixed-deadline Handoff client can serve FIFO waiters for the same key
-under one remote acquisition. Only read-only operations can borrow, and
-the client issues one protected operation at a time for that key. Each
-client process owns its own queues. A queued WRITE must become a new
+under one remote acquisition. Read-only operations and empty benchmark
+sections can borrow. The client issues one protected operation at a time
+for that key. Each client process owns its own queues. A queued WRITE must become a new
 representative, even if a READ waits behind it.
 
 The representative uses the normal authorization path and completes its
-own protected operation first. Before posting each borrowed READ, the
+own protected operation first. Before starting each borrower, the
 client checks the representative's original deadline with the usual
 clock-error and work bounds. A known successor, leader failure, retirement
 ACK, or takeover closes admission. The client waits for the last
@@ -112,12 +112,14 @@ provides no global FIFO guarantee for individual operations.
   protected workload. READs and WRITEs each access one 8-byte word on the
   final replica. This setting requires fixed Handoff and
   `critical_section_ops: 1` when nonzero.
-- `handoff_local_cohort_max` (0–16, default 0) requires a nonzero read share
-  when enabled. Use 0 for the regular distributed path, 1 for local FIFO
-  with a remote grant per operation, and 2–16 to allow borrowing. The
-  cap includes the representative.
-- `protected_reads` and `borrowed_reads` in the client results and CSV
-  count completed pairs inside the measurement window. A borrowed READ
+- `handoff_local_cohort_max` (0–16, default 0) requires either an empty
+  critical section or a nonzero read share when enabled. Use 0 for the
+  regular distributed path, 1 for local FIFO with a remote grant per
+  operation, and 2–16 to allow borrowing. The cap includes the
+  representative.
+- `protected_reads`, `borrowed_reads`, and `borrowed_pairs` in the client
+  results and CSV count completions inside the measurement window.
+  `borrowed_pairs` includes empty sections. A borrowed operation
   contributes one pair and its own latency sample, including local queue
   time. The representative's pair ends when it releases the lease.
 
@@ -135,8 +137,15 @@ for cap in 0 1 4; do
 done
 ```
 
+For the empty-critical-section comparison with CAS, Mu, DecLock, and ShiftLock,
+run `python3 -u experiments/tail_sweep.py` on the CloudLab controller. It
+uses five and ten clients, uniform and Zipf workloads, and 40–1,280
+outstanding operations across the cluster. The tables report throughput,
+local completion share, and full-pair p50, p99, and p99.9. The printed
+download command retrieves the archive of settings, summaries, and logs.
+
 The client queue and lease checks are in
-[`handoff_reader_cohort.cc`](src/bench/handoff_reader_cohort.cc). The
+[`handoff_client_cohort.cc`](src/bench/handoff_client_cohort.cc). The
 existing client state-machine tests exercise release ordering, deadline
 checks, and takeover with a borrowed READ still awaiting its CQE.
 

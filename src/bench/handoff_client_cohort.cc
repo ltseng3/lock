@@ -34,15 +34,15 @@ void ClientEngine::try_start_local_owner(size_t slot) {
 
 void ClientEngine::clear_local_owner(size_t slot) {
     auto& cohort = local_cohorts_.at(ops_.at(slot).lock);
-    if (cohort.owner != slot || cohort.reader != kNoSlot)
-        throw std::logic_error("cannot retire a non-owner or a cohort with an active reader");
+    if (cohort.owner != slot || cohort.borrower != kNoSlot)
+        throw std::logic_error("cannot retire a non-owner or a cohort with an active borrower");
     cohort.owner = kNoSlot;
     cohort.borrowed = 0;
 }
 
 bool ClientEngine::try_borrow(size_t owner_slot, LocalCohort& cohort) {
     auto& owner = ops_.at(owner_slot);
-    if (cohort.head == kNoSlot || !ops_[cohort.head].read_only ||
+    if (cohort.head == kNoSlot || (cfg_.critical_section_ops && !ops_[cohort.head].read_only) ||
         cohort.borrowed + 1 >= cfg_.handoff_local_cohort_max ||
         owner.skipped || owner.successor || owner.leader_retired ||
         net_.peer_failed(leader()))
@@ -52,30 +52,30 @@ bool ClientEngine::try_borrow(size_t owner_slot, LocalCohort& cohort) {
     if ((replacement_ && owner.log_slot < recovery_prefix_[lock_lane(owner.lock, cfg_.mu_lanes)]) ||
         (!replacement_ && recovery_lanes_ready_ != 0))
         return false;
-    // No fresh lease is issued. The bound covers dispatch and all RDMA
-    // effects of this READ, even if the client crashes after posting it.
+    // Check the original lease for each operation, including an empty section.
+    // For READs the bound includes outstanding RDMA effects after a crash.
     if (!cfg_.deadline.can_start(HandoffDeadline::now(), owner.deadline_ns))
         return false;
 
     owner.phase = Phase::HoldingCohort;
-    const size_t reader = pop_local(cohort);
-    cohort.reader = reader;
+    const size_t borrower = pop_local(cohort);
+    cohort.borrower = borrower;
     ++cohort.borrowed;
-    ops_[reader].log_slot = owner.log_slot; // Attribute recovery metrics to this lease.
-    begin_critical_section(reader);
+    ops_[borrower].log_slot = owner.log_slot; // Attribute recovery metrics to this lease.
+    begin_critical_section(borrower);
     return true;
 }
 
 size_t ClientEngine::cohort_owner_to_release(size_t slot) {
     auto& cohort = local_cohorts_.at(ops_.at(slot).lock);
-    if (cohort.reader == slot) {
+    if (cohort.borrower == slot) {
         if (ops_.at(cohort.owner).phase != Phase::HoldingCohort)
-            throw std::logic_error("borrowed READ without a held cohort");
-        cohort.reader = kNoSlot;
+            throw std::logic_error("borrowed operation without a held cohort");
+        cohort.borrower = kNoSlot;
         complete(slot);
         slot = cohort.owner;
     }
-    if (cohort.owner != slot || cohort.reader != kNoSlot ||
+    if (cohort.owner != slot || cohort.borrower != kNoSlot ||
         !ops_[slot].ordered || !ops_[slot].started)
         throw std::logic_error("invalid cohort owner at protected completion");
     // Keep the committed owner until no further borrower can start.

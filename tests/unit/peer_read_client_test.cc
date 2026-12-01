@@ -542,6 +542,32 @@ struct ClientEngineTestAccess {
         require(e.replica_markers_[2].posted == 0);
     }
 
+    static void test_fixed_batched_release_acks() {
+        rdma::Config nc;
+        nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.lock_count = 1;
+        cfg.batch_release_acks = true;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        ClientEngine e(net, cfg);
+        e.submit(0);
+        const auto live = e.ops_[0].request;
+        const auto retired = make_request_id(5, 90);
+        e.retired_.emplace(retired, ClientEngine::Retired{0, 1, make_request_id(6, 1), 2});
+        const std::array ids{retired, live};
+        e.handle(receive(retirement_gc_message(1, 0, ids)));
+        require(e.retired_.empty() && e.ops_[0].leader_retired && e.gc_ack_records_ == 2);
+        e.handle(receive(message(Kind::RecoveryReady, 2)));
+        e.submit(0);
+        const std::array new_id{e.ops_[0].request};
+        e.handle(receive(retirement_gc_message(1, 0, new_id)));
+        require(!e.ops_[0].leader_retired); // Old tenure cannot clean up new state.
+        e.handle(receive(retirement_gc_message(2, 0, new_id)));
+        require(e.ops_[0].leader_retired);
+    }
+
     static void run() {
         test_empty_sections();
         test_retirement_gc();
@@ -551,6 +577,7 @@ struct ClientEngineTestAccess {
         test_marker_batch_fifo();
         test_stalled_follower_markers_do_not_block_leader();
         test_leader_only_markers_follow_promotion();
+        test_fixed_batched_release_acks();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

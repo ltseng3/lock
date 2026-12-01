@@ -41,8 +41,8 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         cfg_.lock_count > 1000)
         throw std::invalid_argument("invalid client window or lock count");
     cfg_.deadline.validate();
-    if (cfg_.recovery_trace && !cfg_.deadline.enabled())
-        throw std::invalid_argument("recovery traces require fixed-deadline Handoff");
+    if ((cfg_.recovery_trace || cfg_.batch_release_acks) && !cfg_.deadline.enabled())
+        throw std::invalid_argument("recovery traces and release ACK batching require fixed-deadline Handoff");
     if (!cfg_.marker_batch || cfg_.marker_batch > rdma::kMaxInlineWordBatch ||
         (cfg_.marker_batch != 1 && !cfg_.deadline.enabled()))
         throw std::invalid_argument("marker batching requires fixed-deadline Handoff and a batch size in 1..16");
@@ -480,7 +480,7 @@ void ClientEngine::handle(const rdma::Completion& c) {
                 if (c.lane != 0)
                     throw std::runtime_error("barrier reply arrived on data lane");
             } else if (kind == Kind::RetirementGc) {
-                if (!cfg_.handoff_gc || c.lane >= cfg_.mu_lanes ||
+                if ((!cfg_.handoff_gc && !cfg_.batch_release_acks) || c.lane >= cfg_.mu_lanes ||
                     c.message.lane != c.lane)
                     throw std::runtime_error("GC on wrong client lane");
             } else if (cfg_.backend != Backend::Cas &&
@@ -507,16 +507,31 @@ void ClientEngine::handle(const rdma::Completion& c) {
                 handle_activation(c); return;
             }
             if (kind == Kind::Next) { handle_next(c); return; }
-            if (kind == Kind::RetirementGc && cfg_.handoff_gc) {
+            if (kind == Kind::RetirementGc && (cfg_.handoff_gc || cfg_.batch_release_acks)) {
                 const auto ids = decode_retirement_gc(c.message, cfg_.self, c.lane);
                 // Validate all IDs before erasing any record.
                 for (size_t i = 0; i < c.message.flags; ++i) {
                     const auto it = retired_.find(ids[i]);
-                    if (it == retired_.end() || it->second.successor ||
-                        lock_lane(it->second.lock, cfg_.mu_lanes) != c.lane)
-                        throw std::runtime_error("GC for unknown or wrong-lane retirement");
+                    if (it != retired_.end()) {
+                        if ((!cfg_.batch_release_acks && it->second.successor) ||
+                            lock_lane(it->second.lock, cfg_.mu_lanes) != c.lane)
+                            throw std::runtime_error("invalid batched retirement");
+                    } else if (cfg_.batch_release_acks) {
+                        const auto active = requests_.find(ids[i]);
+                        if (active != requests_.end() && lock_lane(ops_[active->second].lock, cfg_.mu_lanes) != c.lane)
+                            throw std::runtime_error("early retirement ACK on wrong lane");
+                    } else {
+                        throw std::runtime_error("GC for unknown retirement");
+                    }
                 }
-                for (size_t i = 0; i < c.message.flags; ++i) retired_.erase(ids[i]);
+                for (size_t i = 0; i < c.message.flags; ++i) {
+                    if (!retired_.erase(ids[i]) && cfg_.batch_release_acks) {
+                        // As with a single ACK, expiry can retire a request
+                        // before the client has created its continuation.
+                        if (const auto active = requests_.find(ids[i]); active != requests_.end())
+                            ops_[active->second].leader_retired = true;
+                    }
+                }
                 gc_ack_records_ += c.message.flags;
                 ++gc_ack_messages_;
                 return;
@@ -665,7 +680,7 @@ void ClientEngine::run() {
                     ++marker_stalls_;
                     break;
                 }
-                if (cfg_.handoff_gc &&
+                if ((cfg_.handoff_gc || cfg_.batch_release_acks) &&
                     retired_.size() + requests_.size() >= kGcRetainedLimit) break;
                 if (ops_[i].phase == Phase::Idle && !ops_[i].read_pending) submit(i);
             }
@@ -703,6 +718,7 @@ void ClientEngine::print_result() {
               << ",\"locks\":" << cfg_.lock_count
               << ",\"critical_section_ops\":" << cfg_.critical_section_ops
               << ",\"handoff_gc\":" << (cfg_.handoff_gc ? 1 : 0)
+              << ",\"batch_release_acks\":" << (cfg_.batch_release_acks ? 1 : 0)
               << ",\"gc_next_reclaimed\":" << gc_next_reclaimed_
               << ",\"gc_ack_records\":" << gc_ack_records_
               << ",\"gc_ack_messages\":" << gc_ack_messages_

@@ -1,5 +1,6 @@
 #include "lock/locks/handoff_leader_runtime.h"
 #include "lock/locks/handoff_layout.h"
+#include "lock/locks/handoff_retirement_scanner.h"
 #include "lock/locks/handoff_state.h"
 #include "lock/locks/mu_compact_log.h"
 #include "lock/locks/mu_encoding.h"
@@ -63,16 +64,16 @@ void replication_loop(Shared& s, rdma::Transport& net,
                       size_t lock_count, size_t prepared_window,
                       size_t window, bool profile,
                       size_t lane, size_t lane_count, size_t replication_batch, bool gc,
-                      HandoffDeadline deadline, bool promoted, uint64_t recovered, bool coalesce_frontiers) {
+                      HandoffDeadline deadline, bool promoted, uint64_t recovered, HandoffOptimizations optimizations) {
     pthread_setname_np(pthread_self(), ("lock-repl-" + std::to_string(lane)).c_str());
     try {
         const bool fixed = deadline.enabled();
-        const bool coalesce = fixed && coalesce_frontiers;
+        const bool coalesce = fixed && optimizations.coalesce_frontiers;
         const size_t publication_limit = coalesce ? 2 * replication_batch : replication_batch;
         const size_t capacity = handoff_log_capacity(net.memory_bytes(), fixed, lane_count);
         MuCompactLog log(net, replicas, window, capacity, lane, lane_count,
                          deadline, recovered, promoted ? replicas.front() : 0, publication_limit);
-        HandoffState state(lock_count, prepared_window, gc, deadline);
+        HandoffState state(lock_count, prepared_window, gc, deadline, optimizations.retirement_helper);
         std::deque<Message> append_pending;
         std::vector<rdma::Completion> cqes;
         cqes.reserve(64);
@@ -124,6 +125,24 @@ void replication_loop(Shared& s, rdma::Transport& net,
         // and check only the relevant lock before assigning a successor.
         constexpr auto kRetirementScanPeriod = std::chrono::microseconds(32);
         auto next_retirement_scan = Clock::now() + kRetirementScanPeriod;
+        std::optional<HandoffRetirementScanner> scanner;
+        std::jthread scan_worker;
+        if (optimizations.retirement_helper) {
+            scanner.emplace(lock_count, lane, lane_count);
+            scan_worker = std::jthread([&](std::stop_token stop) {
+                pthread_setname_np(pthread_self(), ("lock-scan-" + std::to_string(lane)).c_str());
+                try {
+                    auto next_scan = Clock::now();
+                    while (!stop.stop_requested()) {
+                        if (Clock::now() < next_scan) continue;
+                        scanner->scan({marker_base, capacity}, HandoffDeadline::now());
+                        next_scan = Clock::now() + kRetirementScanPeriod;
+                    }
+                } catch (...) {
+                    s.report_failure(std::current_exception());
+                }
+            });
+        }
         std::array<Message, MuCompactLog::max_publication> batch;
         constexpr auto kFrontierFlushDelay = std::chrono::microseconds(2);
         std::optional<Clock::time_point> flush_at;
@@ -161,9 +180,18 @@ void replication_loop(Shared& s, rdma::Transport& net,
                         std::cout << "HANDOFF_FOLLOWER_ISOLATED leader=" << net.self()
                                   << " follower=" << *isolated << " lane=" << lane << std::endl;
                 }
-                publish_retirement(state.retire(read_marker, fixed ? HandoffDeadline::now() : 0, write_marker));
+                if (!scanner)
+                    publish_retirement(state.retire(read_marker, fixed ? HandoffDeadline::now() : 0, write_marker));
                 // Space complete scans apart even if a scan itself is costly.
                 next_retirement_scan = Clock::now() + kRetirementScanPeriod;
+            }
+            if (scanner) {
+                LockId key;
+                for (size_t handled = 0; handled < 64 && scanner->try_pop(key); ++handled) {
+                    publish_retirement(state.retire_lock(key, read_marker, HandoffDeadline::now(), write_marker));
+                    scanner->watch(key, state.retirement_watch(key));
+                    scanner->done(key);
+                }
             }
 
             // Preserve the retirement-first optimization without repeatedly
@@ -177,6 +205,8 @@ void replication_loop(Shared& s, rdma::Transport& net,
                     submit_action(s, action);
                     ++emitted;
                 }
+                if (scanner)
+                    scanner->watch(committed->command.lock_id, state.retirement_watch(committed->command.lock_id));
             }
 
             Message request{};
@@ -276,14 +306,15 @@ void handoff_communication_loop(
     rdma::Transport& net, NodeId self,
     const std::vector<NodeId>& clients, size_t lock_count,
     bool profile, size_t lane, size_t lane_count,
-    std::atomic<bool>& started, size_t communication_batch, bool gc, bool fixed) {
+    std::atomic<bool>& started, size_t communication_batch, bool gc, bool fixed, bool batch_release_acks) {
     pthread_setname_np(pthread_self(), ("lock-comm-" + std::to_string(lane)).c_str());
     // Each worker owns client-facing QPs and CQ for exactly one lane.
     // Only lane zero runs Ready/Stop barriers.
     std::vector<rdma::Completion> completions;
     completions.reserve(64);
     std::set<NodeId> ready, finished;
-    LeaderResponseBatch responses(net, self, clients, lane, lane_count, communication_batch, gc, fixed);
+    LeaderResponseBatch responses(net, self, clients, lane, lane_count, communication_batch, gc, fixed,
+                                  batch_release_acks);
     while (!s.stopped.load(std::memory_order_acquire)) {
         if (lane == 0) {
             for (const auto& shard : lanes)
@@ -359,7 +390,7 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
                         size_t inflight_window, bool profile,
                         size_t lane_count, size_t replication_batch,
                         size_t communication_batch, bool gc, HandoffDeadline deadline,
-                        bool promoted, const std::vector<uint64_t>& recovered, bool coalesce_frontiers) {
+                        bool promoted, const std::vector<uint64_t>& recovered, HandoffOptimizations optimizations) {
     if (promoted && recovered.size() != lane_count)
         throw std::invalid_argument("missing recovered lane prefixes");
     if (!replication_batch || replication_batch > MuCompactLog::max_batch ||
@@ -398,7 +429,7 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
         workers.emplace_back([&, shard, lane] {
             replication_loop(*shard, net, replicas, lock_count, prepared_window,
                              inflight_window, profile, lane, lane_count, replication_batch, gc,
-                             deadline, promoted, promoted ? recovered[lane] : 0, coalesce_frontiers);
+                             deadline, promoted, promoted ? recovered[lane] : 0, optimizations);
         });
     }
     for (size_t lane = 1; lane < lane_count; ++lane) {
@@ -406,7 +437,8 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
         workers.emplace_back([&, shard, lane] {
             try {
                 handoff_communication_loop(*shard, lanes, net, self,
-                    clients, lock_count, profile, lane, lane_count, started, communication_batch, gc, deadline.enabled());
+                    clients, lock_count, profile, lane, lane_count, started, communication_batch, gc,
+                    deadline.enabled(), optimizations.batch_release_acks);
             } catch (...) {
                 shard->report_failure(std::current_exception());
             }
@@ -414,6 +446,7 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
     }
     // Lane zero's control loop owns the start/stop barrier.
     handoff_communication_loop(*lanes.front(), lanes, net, self, clients,
-                    lock_count, profile, 0, lane_count, started, communication_batch, gc, deadline.enabled());
+                    lock_count, profile, 0, lane_count, started, communication_batch, gc,
+                    deadline.enabled(), optimizations.batch_release_acks);
 }
 } // namespace lock

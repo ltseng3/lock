@@ -66,6 +66,22 @@ After `now - clock_error >= deadline`, it may create a marker for an expired
 request. It sends a fallback grant only after all earlier acquisitions on the
 key have resolved. The push policy gives a direct handoff a short grace period.
 
+Two optional fixed-deadline settings can be enabled independently in
+`fixed_handoff`.
+
+- `"retirement_helper": true` runs one scanner per lane. It watches the
+  active head's marker and the next expiry or fallback time on a 32 µs
+  cadence, and sends hints to the lane owner. The lane owner rechecks current
+  state before retiring requests or issuing grants. It still checks the
+  affected lock inline before every commit. The helper uses another
+  busy-polling thread per lane.
+- `"batch_release_acks": true` sends up to five exact request IDs per
+  client and lane in one message. Full batches are sent promptly, and
+  partial batches are eligible to send after 16 µs. A request's
+  `NEXT` stays ahead of its ACK on the same queue pair. The ACKs reclaim
+  client continuation state. Recovery still uses release markers and
+  deadlines.
+
 To compare with the old publication cadence, set
 `"frontier_coalescing": false` within the suite's `fixed_handoff` object
 or pass `--handoff-frontier-coalescing=0` to each replica on direct launches.
@@ -193,6 +209,16 @@ Goodput and p99 plots use the uninstrumented trials. Separate four-lane
 diagnostic trials at 640 outstanding collect CPU, network, and batch data.
 Use `--recovery-release-markers leader` with the recovery campaign to
 measure the failover tradeoff.
+
+The short retirement comparison runs the baseline, scanner only, ACK
+batching only, and both at four lanes with leader-only markers. It defaults
+to the first five clients in the topology and sweeps two uniform loads and
+one Zipf load. Use one repetition for 12 trials.
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign retirement-quick \
+    --topology experiments/topologies/apt13.json --repetitions 1
+```
 
 The final `UPLOAD` line gives the archive path. Recovery archives contain
 plots, a trial CSV, manifests, and node and supervisor logs. Throughput plots

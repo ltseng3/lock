@@ -30,6 +30,7 @@ struct ClientConfig {
     bool cas_release_guarded = false;
     bool handoff_peer_read = false;
     bool handoff_gc = false;
+    bool batch_release_acks = false;
     HandoffDeadline deadline;
     size_t marker_batch = 1;
     bool leader_only_markers = false;

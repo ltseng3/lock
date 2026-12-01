@@ -115,6 +115,9 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("fixed Handoff release_markers must be all or leader")
     if type(config.get("frontier_coalescing", True)) is not bool:
         raise ValueError("fixed Handoff frontier_coalescing must be a boolean")
+    for key in ("retirement_helper", "batch_release_acks"):
+        if type(config.get(key, False)) is not bool:
+            raise ValueError(f"fixed Handoff {key} must be a boolean")
     for key in ("leader_crash_ms", "client_crash_ms", "follower_crash_ms"):
         delay = config.get(key)
         if delay is not None and (type(delay) is not int or
@@ -171,8 +174,10 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         for key in ("lease_us", "clock_error_us", "work_bound_us"):
             common.append(arg("handoff-" + key.replace("_", "-"), fixed[key]))
         common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
+        common.append(arg("handoff-batch-release-acks", int(fixed.get("batch_release_acks", False))))
         if node.role == "replica":
             common.append(arg("handoff-frontier-coalescing", int(fixed.get("frontier_coalescing", True))))
+            common.append(arg("handoff-retirement-helper", int(fixed.get("retirement_helper", False))))
         if node.role == "client":
             common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
             common.append(arg("handoff-release-markers", fixed.get("release_markers", "all")))
@@ -461,6 +466,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 record = json.loads(found[0])
                 if (record.get("marker_batch", 1) != suite.get("handoff_marker_batch", 1) or
                     record.get("release_markers", "all") != fixed.get("release_markers", "all") or
+                    record.get("batch_release_acks", 0) != int(fixed.get("batch_release_acks", False)) or
                     record.get("node") != node_id or
                     record.get("backend") != case["backend"] or
                     record.get("workers") != case.get("workers", 1) or

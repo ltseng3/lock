@@ -1,8 +1,15 @@
 #include "lock/locks/handoff_state.h"
+#include <algorithm>
 #include <stdexcept>
 namespace lock {
-HandoffState::HandoffState(size_t locks, size_t window, bool gc, HandoffDeadline deadline)
-    : window_(window), gc_(gc), deadline_(deadline), locks_(locks) {
+namespace {
+uint64_t check_time(uint64_t start, uint64_t delay) {
+    return start + std::min(delay, std::numeric_limits<uint64_t>::max() - start);
+}
+}
+HandoffState::HandoffState(size_t locks, size_t window, bool gc, HandoffDeadline deadline,
+                           bool track_retirement)
+    : window_(window), gc_(gc), deadline_(deadline), track_retirement_(track_retirement), locks_(locks) {
     if (!locks || !window) throw std::invalid_argument("empty handoff locks or window");
 }
 void HandoffState::admit_waiting(State& state, HandoffStep& out) {
@@ -38,6 +45,8 @@ std::vector<Action> HandoffState::committed(const Committed& item) {
     uint64_t position = state.next_position++;
     state.prepared.push_back({command.request, position, item.global_slot,
                               command.deadline_ns, predecessor != 0});
+    if (track_retirement_)
+        state.check_at_ns = std::min(state.check_at_ns, check_time(command.deadline_ns, deadline_.error_ns));
     if (state.prepared.size() == 1) {
         if (state.active_index != static_cast<size_t>(-1))
             throw std::runtime_error("duplicate active handoff lock");
@@ -72,11 +81,16 @@ void HandoffState::retire_one(
     if (state.active_index >= active_locks_.size() ||
         active_locks_[state.active_index] != lock_id || state.prepared.empty())
         throw std::runtime_error("invalid active handoff lock index");
+    uint64_t next_check = std::numeric_limits<uint64_t>::max();
     if (deadline_.enabled()) {
         for (const auto& entry : state.prepared) {
-            if (deadline_.expired(now, entry.deadline_ns) && !read_marker(entry.log_slot)) {
-                write_marker(entry.log_slot, entry.request);
-                out.expired.emplace_back(entry.log_slot, entry.request);
+            if (deadline_.expired(now, entry.deadline_ns)) {
+                if (!read_marker(entry.log_slot)) {
+                    write_marker(entry.log_slot, entry.request);
+                    out.expired.emplace_back(entry.log_slot, entry.request);
+                }
+            } else if (track_retirement_) {
+                next_check = std::min(next_check, check_time(entry.deadline_ns, deadline_.error_ns));
             }
         }
     }
@@ -107,11 +121,14 @@ void HandoffState::retire_one(
                 grant.position = head.position;
                 out.actions.push_back({request_node(head.request), grant});
                 head.fallback_sent = true;
+            } else if (track_retirement_) {
+                next_check = std::min(next_check, check_time(head.head_since, deadline_.fallback_ns));
             }
         }
     }
     admit_waiting(state, out);
     if (state.prepared.empty()) {
+        if (track_retirement_) state.check_at_ns = std::numeric_limits<uint64_t>::max();
         // Swap-remove rather than shifting a potentially large active list.
         const size_t index = state.active_index;
         const size_t moved = active_locks_.back();
@@ -119,7 +136,12 @@ void HandoffState::retire_one(
         locks_[moved].active_index = index;
         active_locks_.pop_back();
         state.active_index = static_cast<size_t>(-1);
-    }
+    } else if (track_retirement_) state.check_at_ns = next_check;
+}
+HandoffRetirementWatch HandoffState::retirement_watch(LockId lock_id) const {
+    const auto& state = locks_.at(lock_id);
+    if (state.prepared.empty()) return {};
+    return {state.prepared.front().log_slot + 1, state.check_at_ns};
 }
 HandoffStep HandoffState::retire_lock(
     LockId lock_id, const ReadMarker& read_marker, uint64_t now,

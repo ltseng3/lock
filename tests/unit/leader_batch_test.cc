@@ -2,6 +2,7 @@
 #include "lock/locks/handoff_state.h"
 #include "lock/locks/mu_compact_log.h"
 #include "lock/locks/handoff_layout.h"
+#include "lock/locks/handoff_retirement_scanner.h"
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -312,6 +313,70 @@ void test_expired_middle_request() {
     require(state.retire(read, 104, write).actions.empty());
 }
 
+void test_retirement_scan_hints() {
+    HandoffState state(4, 4, false, {100, 2, 3, 30}, true);
+    HandoffRetirementScanner scanner(4, 1, 2);
+    std::array<uint64_t, 3> markers{};
+    const auto read = [&](uint64_t slot) { return markers.at(slot); };
+    const auto write = [&](uint64_t slot, RequestId id) { markers.at(slot) = id; };
+    for (size_t i = 0; i < markers.size(); ++i) {
+        auto request = acquire(i + 1);
+        request.deadline_ns = i == 1 ? 100 : 200 + i;
+        state.admit(request);
+        state.committed({i, request});
+    }
+    scanner.watch(1, state.retirement_watch(1));
+    auto retire_hint = [&](uint64_t now) {
+        LockId key;
+        require(scanner.try_pop(key) && key == 1);
+        auto outcome = state.retire_lock(key, read, now, write);
+        scanner.watch(key, state.retirement_watch(key));
+        scanner.done(key);
+        require(!scanner.try_pop(key));
+        return outcome;
+    };
+    LockId unused;
+    scanner.scan(markers, 101);
+    require(!scanner.try_pop(unused));
+    scanner.scan(markers, 102);
+    scanner.scan(markers, 102); // Coalesce duplicate hints.
+    auto expired = retire_hint(102);
+    require(expired.expired.size() == 1 && expired.expired[0].first == 1 && expired.actions.empty());
+    markers[0] = acquire(1).request;
+    scanner.scan(markers, 105);
+    require(retire_hint(105).actions.size() == 2);
+    scanner.scan(markers, 134);
+    require(!scanner.try_pop(unused));
+    scanner.scan(markers, 135);
+    const auto grant = retire_hint(135);
+    require(grant.actions.size() == 1 && message_kind(grant.actions[0].message) == Kind::Grant);
+    markers[2] = acquire(3).request;
+    scanner.scan(markers, 136);
+    // The targeted commit check can retire a lock before an old hint is used.
+    require(state.retire_lock(1, read, 136, write).actions.size() == 1);
+    require(retire_hint(136).actions.empty());
+    scanner.scan(markers, 300);
+    require(!scanner.try_pop(unused));
+}
+
+void test_timed_release_acks(rdma::Transport& net) {
+    sends.clear();
+    LeaderResponseBatch batch(net, 1, {6}, 1, 2, 8, false, true, true);
+    SpscQueue<Action> queue;
+    const auto first = make_request_id(6, 1), second = make_request_id(6, 2);
+    const auto now = LeaderResponseBatch::Clock::time_point{} + std::chrono::seconds(1);
+    require(queue.try_push({6, message(Kind::Next, 0, 1, first)}));
+    require(queue.try_push({6, message(Kind::ReleaseAck, 0, 1, first)}));
+    require(batch.drain(queue, now) == 1);
+    require(message_kind(sends.back().messages.front()) == Kind::Next);
+    require(queue.try_push({6, message(Kind::ReleaseAck, 0, 1, second)}));
+    require(batch.drain(queue, now + LeaderResponseBatch::release_ack_delay / 2) == 0);
+    require(batch.drain(queue, now + LeaderResponseBatch::release_ack_delay) == 1);
+    const auto& ack = sends.back().messages.front();
+    const auto ids = decode_retirement_gc(ack, 6, 1);
+    require(ack.flags == 2 && ids[0] == first && ids[1] == second);
+}
+
 void test_gc_responses(rdma::Transport& net) {
     sends.clear();
     LeaderResponseBatch batch(net, 1, {6,7}, 1, 2, 8, true);
@@ -377,6 +442,8 @@ int main() {
     test_stalled_follower_isolation(net, 32, 248);
     test_fixed_lane_publication();
     test_expired_middle_request();
+    test_retirement_scan_hints();
+    test_timed_release_acks(net);
     test_gc_responses(net);
     test_responses(net);
 }

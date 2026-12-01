@@ -72,6 +72,12 @@ int main(int argc, char** argv) {
         const auto coalesce_frontiers = opt.number("handoff-frontier-coalescing", fixed ? 1 : 0);
         if (coalesce_frontiers > 1 || (coalesce_frontiers && !fixed))
             throw std::invalid_argument("handoff-frontier-coalescing requires fixed Handoff and 0 or 1");
+        const auto retirement_helper = opt.number("handoff-retirement-helper", 0);
+        const auto batch_acks = opt.number("handoff-batch-release-acks", 0);
+        if (retirement_helper > 1 || batch_acks > 1 || (!fixed && (retirement_helper || batch_acks)))
+            throw std::invalid_argument("handoff retirement optimizations require fixed Handoff and 0 or 1");
+        const lock::HandoffOptimizations optimizations{coalesce_frontiers != 0, retirement_helper != 0,
+                                                       batch_acks != 0};
         const bool leader = cfg.self == replicas.front();
         if (fixed) {
             if (backend != lock::Backend::Handoff || replicas.size() != 3 ||
@@ -109,7 +115,7 @@ int main(int argc, char** argv) {
                                              handoff_inflight_window,
                                              profile_requested, mu_lanes, replication_batch,
                                              cfg.communication_batch, gc != 0, deadline, fixed && !leader, recovered,
-                                             coalesce_frontiers != 0);
+                                             optimizations);
             } else {
                 // Follower NICs accept one-sided header WRITEs autonomously.
                 // No application-side polling in the measured path.

@@ -30,7 +30,8 @@ def sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 def exclusive_tuning(suite: dict, backend: str) -> dict:
-    tuning = {"read_atomic_depth": suite.get("read_atomic_depth", 1)}
+    tuning = {"read_atomic_depth": suite.get("read_atomic_depth", 1),
+              "local_cohort_max": suite.get("local_cohort_max", 1)}
     if backend == "declock":
         tuning["cql_prefetch"] = suite.get("cql_prefetch", "successor")
     if backend == "shiftlock":
@@ -49,7 +50,8 @@ def cases(suite: dict):
     allowed = {"cas", "mu", "handoff", *EXCLUSIVE_BACKENDS}
     if set(suite["backends"]) - allowed:
         raise ValueError("unknown backend")
-    for key, bounds in (("read_atomic_depth", (1, 16)), ("shift_retry_base_ns", (0, 1000000))):
+    for key, bounds in (("read_atomic_depth", (1, 16)), ("shift_retry_base_ns", (0, 1000000)),
+                        ("local_cohort_max", (1, 16))):
         if key in suite and (type(suite[key]) is not int or not bounds[0] <= suite[key] <= bounds[1]):
             raise ValueError(f"{key} must be an integer in {bounds[0]}..{bounds[1]}")
     shards = suite.get("memory_shards", 3)
@@ -543,6 +545,13 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         any(type(value) is not int or value < 0 for value in per_shard) or
                         sum(per_shard) != record.get("completed")):
                         raise ValueError(f"invalid exclusive shard accounting from node {node_id}")
+                    measured_local = record.get("local_pairs")
+                    total_local = record.get("local_pairs_total")
+                    if (type(measured_local) is not int or type(total_local) is not int or
+                        not 0 <= measured_local <= min(total_local, record["completed"]) or
+                        total_local > record["total_completed"] or
+                        (suite.get("local_cohort_max", 1) == 1 and total_local != 0)):
+                        raise ValueError(f"invalid local cohort accounting from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
                 if (record.get("latency_samples") != record["completed"] or

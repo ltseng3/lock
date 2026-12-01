@@ -37,6 +37,7 @@ struct Settings {
     bool full_ring_prefetch;
     uint32_t retry_base_ns;
     uint8_t read_atomic_depth;
+    unsigned local_cohort_max;
 
     size_t slots() const { return workers * outstanding; }
 };
@@ -85,6 +86,7 @@ void wait_control(rdma::Transport& net, Clock::time_point deadline, Handle handl
 Message ready_message(NodeId self, const Settings& settings) {
     Message ready = message(Kind::Ready, self);
     ready.flags = static_cast<uint32_t>(settings.protocol) |
+                  ((settings.local_cohort_max - 1) << 2) |
                   (settings.full_ring_prefetch ? 1u << 7 : 0) |
                   (settings.retry_base_ns << 8);
     ready.position = settings.locks | (uint64_t{settings.memory.signature()} << 32);
@@ -151,10 +153,11 @@ void wait_from_coordinator(rdma::Transport& net, NodeId coordinator, Kind expect
     }, [&] { return received; });
 }
 
-template<Protocol protocol>
+template<Protocol protocol, bool use_local_cohort>
 void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
-    Client<protocol> engine(net, settings.memory, settings.slots(), layout,
-                            settings.retry_base_ns, settings.seed);
+    Client<protocol, rdma::Transport, use_local_cohort> engine(
+        net, settings.memory, settings.slots(), layout, settings.retry_base_ns,
+        settings.seed, settings.locks, settings.local_cohort_max);
     std::vector<LockPicker> pickers;
     pickers.reserve(settings.workers);
     for (size_t i = 0; i < settings.workers; ++i)
@@ -181,6 +184,7 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     for (size_t slot = 0; slot < settings.slots(); ++slot) submit(slot);
 
     size_t total_completed = 0;
+    size_t local_pairs = 0;
     std::array<size_t, 256> pairs_by_memory{};
     uint32_t polls = 0;
     while (engine.active()) {
@@ -194,6 +198,7 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
                 samples.record(duration_cast<nanoseconds>(done.acquired - done.submitted).count(),
                                duration_cast<nanoseconds>(done.released - done.submitted).count());
                 ++pairs_by_memory[done.memory];
+                if constexpr (use_local_cohort) local_pairs += done.local;
             }
             ++total_completed;
             if (Clock::now() < deadline) submit(done.worker);
@@ -219,6 +224,9 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
               << ",\"latency_sample_capacity\":" << samples.capacity()
               << ",\"completed\":" << samples.size() << ",\"latency_samples\":" << samples.size()
               << ",\"total_completed\":" << total_completed
+              << ",\"local_cohort_max\":" << settings.local_cohort_max
+              << ",\"local_pairs\":" << local_pairs
+              << ",\"local_pairs_total\":" << ops.local_pairs
               << ",\"ring_slots\":" << layout.ring << ",\"lock_bytes\":" << layout.bytes_per_lock()
               << ",\"cql_prefetch\":\""
               << (protocol == Protocol::ShiftLock ? "none" :
@@ -245,6 +253,14 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     for (size_t i = 0; i < nodes.size(); ++i)
         std::cout << (i ? "," : "") << pairs_by_memory[nodes[i]];
     std::cout << "]}" << std::endl;
+}
+
+template<Protocol protocol>
+void run_protocol(rdma::Transport& net, const Settings& settings, Layout layout) {
+    if (settings.local_cohort_max > 1)
+        run_client<protocol, true>(net, settings, layout);
+    else
+        run_client<protocol, false>(net, settings, layout);
 }
 
 } // namespace
@@ -282,7 +298,8 @@ int main(int argc, char** argv) {
             prefetch == "ring",
             static_cast<uint32_t>(bounded(opt, "shift-retry-base-ns",
                                          backend == "shiftlock" ? 1000 : 0, 0, 1000000)),
-            static_cast<uint8_t>(bounded(opt, "read-atomic-depth", 1, 1, 16))
+            static_cast<uint8_t>(bounded(opt, "read-atomic-depth", 1, 1, 16)),
+            static_cast<unsigned>(bounded(opt, "local-cohort-max", 1, 1, kMaxLocalCohort))
         };
         if (settings.slots() > kMaxWorkers)
             throw std::invalid_argument("workers * outstanding exceeds the exclusive benchmark slot limit");
@@ -338,9 +355,9 @@ int main(int argc, char** argv) {
                 if (table_end(i) > net.remote_memory_bytes(memory[i]) - scratch_bytes)
                     throw std::runtime_error("remote lock shard does not fit memory registration");
             if (settings.protocol == Protocol::DecLock)
-                run_client<Protocol::DecLock>(net, settings, layout);
+                run_protocol<Protocol::DecLock>(net, settings, layout);
             else
-                run_client<Protocol::ShiftLock>(net, settings, layout);
+                run_protocol<Protocol::ShiftLock>(net, settings, layout);
         }
         return 0;
     } catch (const std::exception& error) {

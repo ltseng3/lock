@@ -256,6 +256,29 @@ campaign command. Individual suites can set `"memory_shards": 1` or
 `--memory-nodes=1,2,3` on each node. The existing `--memory-node=1`
 syntax selects a single server.
 
+#### Local lock cohorts
+
+Add `--local-cohort-max 4` to the `exclusive-quick` command, or set
+`"local_cohort_max": 4` in an experiment suite. The standalone binary
+also accepts `--local-cohort-max=4`. Both lock backends use the same
+per-client-host FIFO policy. The default is 1, which keeps one remote
+acquire/release pair per operation and bypasses the local queue.
+
+With a cap of 4, one request acquires the remote lock and retains its
+ticket or tail token while up to three queued same-host requests execute
+their empty critical sections in FIFO order. The representative then
+releases the remote lock through CQL or ShiftLock. Any remaining local
+waiter must acquire the remote lock again. This bounds reuse of each
+remote acquisition. DecLock's timestamp-based ordering across hosts is
+outside this mode.
+
+Each local request contributes one completed pair and one latency sample
+inside the usual measurement window. The representative completes at
+the usual remote release boundary. Results report `local_pairs` inside
+the measurement window and `local_pairs_total` including warmup and drain.
+For an A/B comparison, hold sharding, workload and RDMA settings fixed
+and compare caps of 1 and 4.
+
 The bundle includes goodput and worst-client acquisition p99 plots,
 per-trial CSVs, manifests with active nodes, and raw logs. The baseline
 client logs also include memory-node verbs and peer notifications, whose

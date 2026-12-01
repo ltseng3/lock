@@ -68,6 +68,12 @@ class TestResourcePolling(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "empty critical section"):
                     next(cases(dict(suite, critical_section_ops=1)))
 
+    def test_exclusive_local_cohort_labels_and_scopes_the_setting(self):
+        suites = dict(exclusive_quick_suites(1, 5, local_cohort_max=4))
+        self.assertEqual(suites["declock-cql-3mn-local4-uniform"]["local_cohort_max"], 4)
+        self.assertEqual(suites["shiftlock-rc-cas-3mn-local4-zipf_0.99"]["local_cohort_max"], 4)
+        self.assertNotIn("local_cohort_max", suites["fixed-handoff-uniform"])
+
     def test_resource_modes_pair_seed_and_rotate(self):
         [(name, suite)] = resource_suites(3, 1000, None, quick=True)
         self.assertEqual(name, "fixed-publication-16")

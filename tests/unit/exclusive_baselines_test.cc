@@ -187,6 +187,107 @@ void sharded_round_trips() {
     }
 }
 
+template<Protocol protocol>
+void local_cohort_bounds_and_reuses_remote_ownership() {
+    const MemoryShards shards({1, 2, 3});
+    const Layout layout(protocol, 5);
+    Fabric fabric(layout);
+    Network net{fabric, 4, {}};
+    Client<protocol, Network, true> client(net, shards, 5, layout, 0, 1, 3, 3);
+    constexpr auto acquire = protocol == Protocol::DecLock ? Verb::Faa : Verb::Cas;
+    constexpr auto acquire_cqe = protocol == Protocol::DecLock
+        ? CompletionKind::FetchAdd : CompletionKind::CompareSwap;
+    constexpr auto release = protocol == Protocol::DecLock ? Verb::Dequeue : Verb::Cas;
+    constexpr auto release_cqe = protocol == Protocol::DecLock
+        ? CompletionKind::Read : CompletionKind::CompareSwap;
+
+    for (size_t slot = 0; slot < 4; ++slot) client.submit(slot, 2, Clock::now());
+    expect(fabric.work.size() == 1 && fabric.work.front().to == 3,
+           "local waiters issued competing remote requests");
+    fabric.execute(4, acquire);
+    fabric.deliver(4, acquire_cqe, client);
+    expect(client.finished().size() == 2 && client.active() == 2,
+           "one grant did not run exactly the configured local cohort");
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& pair = client.finished()[i];
+        expect(pair.local && pair.worker == i + 1 && pair.memory == 3,
+               "local waiters did not finish in FIFO order on the correct shard");
+    }
+    client.clear_finished();
+    client.submit(4, 2, Clock::now());
+    expect(fabric.work.size() == 1 && fabric.work.front().verb == release,
+           "late arrival accrued new remote work while the representative was releasing");
+
+    fabric.execute(4, release);
+    fabric.deliver(4, release_cqe, client);
+    expect(client.finished().size() == 1 && !client.finished().front().local &&
+           fabric.work.size() == 1 && fabric.work.front().id == 4,
+           "oldest remaining waiter did not start a new remote acquisition");
+    client.clear_finished();
+    fabric.execute(4, acquire);
+    fabric.deliver(4, acquire_cqe, client);
+    expect(client.finished().size() == 1 && client.finished().front().local &&
+           client.finished().front().worker == 4, "next cohort lost its local waiter");
+    client.clear_finished();
+    fabric.execute(4, release);
+    fabric.deliver(4, release_cqe, client);
+    expect(client.active() == 0 && client.finished().size() == 1 &&
+           client.counters().local_pairs == 3 && client.counters().peer_sends == 0,
+           "local cohort accounting was incorrect");
+    const auto& counters = client.counters();
+    if constexpr (protocol == Protocol::DecLock)
+        expect(counters.faa == 4 && counters.reads == 2, "unexpected CQL remote verbs");
+    else
+        expect(counters.cas == 4, "unexpected ShiftLock remote verbs");
+}
+
+template<Protocol protocol>
+void local_cohort_releases_to_remote_waiter() {
+    const MemoryShards shards({1, 2, 3});
+    const Layout layout(protocol, 3);
+    Fabric fabric(layout);
+    Network local{fabric, 4, {}}, remote{fabric, 5, {}};
+    Client<protocol, Network, true> first(local, shards, 2, layout, 0, 1, 3, 2);
+    Client<protocol, Network> second(remote, shards, 1, layout);
+    first.submit(0, 2, Clock::now());
+    first.submit(1, 2, Clock::now());
+    second.submit(0, 2, Clock::now());
+
+    if constexpr (protocol == Protocol::DecLock) {
+        fabric.execute(4, Verb::Faa);
+        fabric.execute(5, Verb::Faa);
+        fabric.deliver(5, CompletionKind::FetchAdd, second);
+        fabric.execute(5, Verb::Write);
+        fabric.deliver(5, CompletionKind::Write, second);
+        fabric.deliver(4, CompletionKind::FetchAdd, first);
+        fabric.execute(4, Verb::Dequeue);
+        fabric.deliver(4, CompletionKind::Read, first);
+    } else {
+        fabric.execute(4, Verb::Cas);
+        for (int i = 0; i < 2; ++i) {
+            fabric.execute(5, Verb::Cas);
+            fabric.deliver(5, CompletionKind::CompareSwap, second);
+        }
+        fabric.execute(5, Verb::Send);
+        fabric.deliver(4, CompletionKind::Receive, first);
+        fabric.deliver(4, CompletionKind::CompareSwap, first);
+    }
+
+    expect(first.finished().size() == 2 && first.finished().front().local &&
+           second.finished().empty(), "remote handoff skipped the queued local request");
+    fabric.execute(4, Verb::Send);
+    fabric.deliver(5, CompletionKind::Receive, second);
+    if constexpr (protocol == Protocol::DecLock) {
+        fabric.execute(5, Verb::Dequeue);
+        fabric.deliver(5, CompletionKind::Read, second);
+    } else {
+        fabric.execute(5, Verb::Cas);
+        fabric.deliver(5, CompletionKind::CompareSwap, second);
+    }
+    expect(second.finished().size() == 1 && !second.finished().front().local &&
+           first.active() == 0 && second.active() == 0, "remote handoff did not drain");
+}
+
 void uncontended_paths() {
     for (const bool full_ring : {false, true}) {
         Trial<Protocol::DecLock> cql(full_ring);
@@ -299,6 +400,10 @@ int main() {
     sharded_round_trips<Protocol::DecLock>();
     sharded_round_trips<Protocol::ShiftLock>();
     uncontended_paths();
+    local_cohort_bounds_and_reuses_remote_ownership<Protocol::DecLock>();
+    local_cohort_bounds_and_reuses_remote_ownership<Protocol::ShiftLock>();
+    local_cohort_releases_to_remote_waiter<Protocol::DecLock>();
+    local_cohort_releases_to_remote_waiter<Protocol::ShiftLock>();
     cql_delayed_publication();
     shift_delayed_successor(false, 0);
     shift_delayed_successor(false, 1000);

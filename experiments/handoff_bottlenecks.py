@@ -174,7 +174,8 @@ def retirement_quick_suites(repetitions: int, client_count: int):
                 outstanding=[load // (4 * client_count) for load in loads])
 
 
-def exclusive_quick_suites(repetitions: int, client_count: int, memory_shards: int = 3):
+def exclusive_quick_suites(repetitions: int, client_count: int, memory_shards: int = 3,
+                           local_cohort_max: int = 1):
     variants = dict(lane_comparison_suites(repetitions, client_count, 1000, None))
     handoff = variants["fixed-leader-markers-4l"]
     fixed = dict(handoff["fixed_handoff"], batch_release_acks=True, retirement_helper=False)
@@ -185,9 +186,10 @@ def exclusive_quick_suites(repetitions: int, client_count: int, memory_shards: i
         workload_settings = dict(distributions=[workload], outstanding=[n // slots for n in loads])
         yield f"fixed-handoff-{workload}", dict(handoff, **workload_settings)
         for backend, label in (("declock", "declock-cql"), ("shiftlock", "shiftlock-rc-cas")):
-            yield f"{label}-{memory_shards}mn-{workload}", dict(
+            cohort = f"-local{local_cohort_max}" if local_cohort_max > 1 else ""
+            yield f"{label}-{memory_shards}mn{cohort}-{workload}", dict(
                 exclusive, **workload_settings, backends=[backend], mu_lanes=1,
-                memory_shards=memory_shards)
+                memory_shards=memory_shards, local_cohort_max=local_cohort_max)
 
 
 def write_client_subset(path: Path, source: Path, count: int) -> None:
@@ -245,6 +247,8 @@ def main() -> int:
                         help="Use the first 5 or 10 clients from the topology for comparison campaigns")
     parser.add_argument("--exclusive-memory-shards", type=int, choices=(1, 2, 3),
                         help="Memory nodes for DecLock and ShiftLock in exclusive-quick (default 3)")
+    parser.add_argument("--local-cohort-max", type=int,
+                        help="Pairs per DecLock or ShiftLock remote acquisition in exclusive-quick (1..16, default 1)")
     parser.add_argument("--resource-quick", action="store_true",
                         help="Only fixed-deadline Handoff, uniform, at low and high load")
     parser.add_argument("--resource-poll-ms", type=int,
@@ -263,6 +267,11 @@ def main() -> int:
         parser.error("recovery options require --campaign recovery")
     if args.exclusive_memory_shards and args.campaign != "exclusive-quick":
         parser.error("--exclusive-memory-shards requires --campaign exclusive-quick")
+    if args.local_cohort_max is not None:
+        if args.campaign != "exclusive-quick":
+            parser.error("--local-cohort-max requires --campaign exclusive-quick")
+        if not 1 <= args.local_cohort_max <= 16:
+            parser.error("--local-cohort-max must be 1..16")
     comparison = args.campaign in ("lane-compare", "retirement-quick", "exclusive-quick")
     if args.compare_clients and not comparison:
         parser.error("--compare-clients requires a comparison campaign")
@@ -299,7 +308,8 @@ def main() -> int:
                     selected = retirement_quick_suites(args.repetitions, compare_clients)
                 elif args.campaign == "exclusive-quick":
                     selected = exclusive_quick_suites(
-                        args.repetitions, compare_clients, args.exclusive_memory_shards or 3)
+                        args.repetitions, compare_clients, args.exclusive_memory_shards or 3,
+                        args.local_cohort_max or 1)
                 else:
                     selected = lane_comparison_suites(args.repetitions, compare_clients, interval, args.resource_cpu)
             else:

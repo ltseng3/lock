@@ -26,7 +26,8 @@ class TestExperiment(unittest.TestCase):
     def test_exclusive_tuning_reaches_the_correct_binary(self):
         suite = dict(self.suite, backends=["declock", "shiftlock"], critical_section_ops=0,
                      outstanding=[1], latency_sample_capacity=2000000,
-                     cql_prefetch="ring", shift_retry_base_ns=0, read_atomic_depth=4)
+                     cql_prefetch="ring", shift_retry_base_ns=0,
+                     read_atomic_depth=4, local_cohort_max=4)
         for backend, selected, excluded in (
             ("declock", "--cql-prefetch=ring", "--shift-retry-base-ns"),
             ("shiftlock", "--shift-retry-base-ns=0", "--cql-prefetch"),
@@ -37,6 +38,7 @@ class TestExperiment(unittest.TestCase):
                 self.assertEqual(argv[0], "./build/lock_exclusive_bench")
                 self.assertIn(selected, argv)
                 self.assertIn("--read-atomic-depth=4", argv)
+                self.assertIn("--local-cohort-max=4", argv)
                 self.assertIn("--memory-nodes=1,2,3", argv)
                 self.assertFalse(any(arg.startswith(excluded) for arg in argv))
         one_shard = dict(suite, memory_shards=1)
@@ -45,6 +47,8 @@ class TestExperiment(unittest.TestCase):
                       process_command(self.topo, self.topo.by_id(1), one_shard, case))
         with self.assertRaisesRegex(ValueError, "memory_shards"):
             next(cases(dict(suite, memory_shards=4)))
+        with self.assertRaisesRegex(ValueError, "local_cohort_max"):
+            next(cases(dict(suite, local_cohort_max=17)))
         with self.assertRaisesRegex(ValueError, "read_atomic_depth"):
             next(cases(dict(suite, read_atomic_depth=17)))
 

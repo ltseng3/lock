@@ -37,7 +37,7 @@ class Topology:
         if not nodes or len(ids) != len(set(ids)) or min(ids) < 1 or max(ids) > 255:
             raise ValueError("node IDs must be distinct and in 1..255")
         if len({n.ssh_host for n in nodes}) != len(nodes):
-            raise ValueError("SSH hosts must be distinct for the eight-node setup")
+            raise ValueError("SSH hosts must be distinct")
         if len({n.rdma_ip for n in nodes}) != len(nodes):
             raise ValueError("RDMA IPs must be distinct")
         for n in nodes:

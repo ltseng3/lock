@@ -72,7 +72,7 @@ def peak_suites(repetitions: int):
 
 
 
-def recovery_suites(repetitions: int, victim: int):
+def recovery_suites(repetitions: int, victim: int, client_count: int = 5):
     fixed = json.loads((ROOT / "experiments/suites/fixed-handoff-push.json").read_text())
     fixed.update(workers=[4], outstanding=[16], prepared_window=64,
                  handoff_inflight_window=256, handoff_marker_batch=16,
@@ -110,7 +110,8 @@ def recovery_suites(repetitions: int, victim: int):
                     faults=dict(leader_crash_ms=history_ms))
     for scenario in ("none", "leader"):
         for outstanding in (4, 32):
-            yield setup(f"zipf-{scenario}-load-{outstanding * 20}", "load", "zipf", scenario,
+            total_outstanding = outstanding * fixed["workers"][0] * client_count
+            yield setup(f"zipf-{scenario}-load-{total_outstanding}", "load", "zipf", scenario,
                         outstanding=[outstanding])
         yield setup(f"zipf-{scenario}-publication-8", "publication", "zipf", scenario,
                     replication_batch=8)
@@ -210,9 +211,8 @@ def main() -> int:
         command.append("--dry-run")
     if args.campaign == "recovery" or resource_campaign:
         topo = Topology.load(args.topology)
-        if len(topo.replicas) != 3 or (args.campaign != "fixed-lanes" and len(topo.clients) != 5):
-            parser.error(f"the {args.campaign} campaign requires three replicas"
-                         + (" and five clients" if args.campaign != "fixed-lanes" else ""))
+        if len(topo.replicas) != 3:
+            parser.error(f"the {args.campaign} campaign requires three replicas")
         if resource_campaign:
             interval = 1000 if args.resource_poll_ms is None else args.resource_poll_ms
             if not 250 <= interval <= 2000 or (args.resource_cpu is not None and args.resource_cpu < 0):
@@ -222,9 +222,16 @@ def main() -> int:
             else:
                 selected = resource_suites(args.repetitions, interval, args.resource_cpu, args.resource_quick)
         else:
+            if len(topo.clients) < 2 and args.recovery_scenario not in ("none", "follower", "leader"):
+                parser.error("client-crash scenarios require at least two clients")
+            lanes = args.recovery_lanes or 1
+            settings = {"mu_lanes": lanes}
+            if lanes > 1 and len(topo.clients) > 5:
+                # Longer multi-lane trials need room for the larger published history.
+                settings["server_memory_mib"] = 1024
             selected = (
-                (name, dict(suite, mu_lanes=args.recovery_lanes or 1))
-                for name, suite in recovery_suites(args.repetitions, topo.clients[-1])
+                (name, dict(suite, **settings))
+                for name, suite in recovery_suites(args.repetitions, topo.clients[-1], len(topo.clients))
                 if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
             )
     else:

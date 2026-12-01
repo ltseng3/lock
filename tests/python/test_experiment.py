@@ -69,6 +69,33 @@ class TestExperiment(unittest.TestCase):
         self.assertEqual(self.topo.by_id(8).rdma_ip, "10.10.1.8")
         self.assertIn("1@10.10.1.1", self.topo.peers_arg())
 
+    def test_apt13_uses_management_hosts_and_private_experiment_ips(self):
+        topo = Topology.load(ROOT / "experiments/topologies/apt13.json")
+        self.assertEqual(topo.replicas, (1, 2, 3))
+        self.assertEqual(topo.clients, tuple(range(4, 14)))
+        self.assertEqual(topo.by_id(topo.controller_node_id).ssh_host, "apt158.apt.emulab.net")
+        self.assertEqual(topo.peers_arg(), ",".join(f"{n}@10.10.1.{n}" for n in range(1, 14)))
+        remote = Remote(topo.ssh_user, local_node_id=topo.controller_node_id)
+        node = topo.by_id(13)
+        with tempfile.TemporaryDirectory() as dest, mock.patch.object(Remote, "_run", return_value="") as run:
+            remote.command(node, "true")
+            remote.deploy(node, ROOT, "/tmp/lock-test")
+            remote.collect(node, "/tmp/lock-test/node.log", pathlib.Path(dest) / "node.log")
+            remote.command(topo.by_id(4), "true")
+        ssh, mkdir, sync, scp, local = [call.args[0] for call in run.call_args_list]
+        target = "tsengle@apt141.apt.emulab.net"
+        self.assertIn(target, ssh)
+        self.assertIn(target, mkdir)
+        self.assertIn(f"{target}:/tmp/lock-test/", sync)
+        self.assertIn(f"{target}:/tmp/lock-test/node.log", scp)
+        self.assertEqual(local, ["bash", "-lc", "true"])
+
+    def test_recovery_load_labels_follow_client_count(self):
+        suites = dict(recovery_suites(1, 13, 10))
+        self.assertEqual(len(suites), 33)
+        self.assertEqual(suites["uniform-client"]["fixed_handoff"]["victim"], 13)
+        self.assertEqual(suites["zipf-leader-load-1280"]["outstanding"], [32])
+
     def test_case_count(self):
         self.assertEqual(len(list(cases(self.suite))), 3 * 3 * 2 * 5 * 5)
 

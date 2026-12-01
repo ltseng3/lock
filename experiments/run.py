@@ -422,7 +422,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
             wait_for(remote, tuple(topo.by_id(n) for n in survivors),
                      folder, "RESULT ", duration)
         if not smoke:
-            # Fetch all eight logs concurrently; serial SSH calls dominate short trials.
+            # Fetch node logs concurrently; serial SSH calls dominate short trials.
             with ThreadPoolExecutor(max_workers=len(topo.nodes)) as pool:
                 logs = dict(zip(
                     (n.id for n in topo.nodes),

@@ -1,8 +1,8 @@
-# Eight-node CloudLab runs
+# CloudLab runs
 
 The experiment controller runs on **node 4 (10.10.1.4)**, and uses the SSH user **tsengle** by default.
 
-The topology files contain `"controller_node_id": 4` and `"ssh_user": "tsengle"`. For node 4, the controller runs shell commands and rsync locally and copies logs directly; **no SSH or SCP to 10.10.1.4** is attempted. All other nodes are accessed by SSH as `tsengle@10.10.1.X`. The SSH and RDMA addresses remain independently configurable via `ssh_host` and `rdma_ip`.
+The topology files contain `"controller_node_id": 4` and `"ssh_user": "tsengle"`. For node 4, the controller runs commands and copies files locally. For other nodes it uses `ssh_host` for SSH, rsync, and SCP. It uses `rdma_ip` for benchmark peers and crash coordination. The original `apt8.json` uses private IPs for both fields.
 
 Run from the repository checkout on node 4:
 
@@ -17,7 +17,18 @@ The default layout has replica nodes 1–3 and client nodes 4–8. For the optio
 
     python3 experiments/run.py --topology experiments/topologies/apt8_five.json --suite experiments/suites/five_small.json
 
-Start on node 4 with Python 3.8 or later and SSH access to the other seven
+For the 13-node Apt allocation, use `experiments/topologies/apt13.json`.
+Replicas are nodes 1–3, clients are nodes 4–13, and the controller is
+`apt158.apt.emulab.net` (node 4). The configured Apt hostnames are used
+for SSH, rsync, and log collection. Experiment traffic uses the private
+addresses `10.10.1.1` through `10.10.1.13` in node order.
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign fixed-lanes \
+    --repetitions 1 --topology experiments/topologies/apt13.json
+```
+
+Start on node 4 with Python 3.8 or later and SSH access to the other
 hosts. The runner checks dependencies before rsync and installs missing
 packages from the Ubuntu or Debian repositories using root or noninteractive
 sudo. The recovery and resource campaigns also check Matplotlib and NumPy on

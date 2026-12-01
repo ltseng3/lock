@@ -1,0 +1,105 @@
+{
+  "name": "cloudlab-apt13",
+  "tcp_port": 18515,
+  "ib_port": 1,
+  "device": "",
+  "replicas": [
+    1,
+    2,
+    3
+  ],
+  "clients": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+  ],
+  "nodes": [
+    {
+      "id": 1,
+      "ssh_host": "apt181.apt.emulab.net",
+      "rdma_ip": "10.10.1.1",
+      "role": "replica"
+    },
+    {
+      "id": 2,
+      "ssh_host": "apt185.apt.emulab.net",
+      "rdma_ip": "10.10.1.2",
+      "role": "replica"
+    },
+    {
+      "id": 3,
+      "ssh_host": "apt145.apt.emulab.net",
+      "rdma_ip": "10.10.1.3",
+      "role": "replica"
+    },
+    {
+      "id": 4,
+      "ssh_host": "apt158.apt.emulab.net",
+      "rdma_ip": "10.10.1.4",
+      "role": "client"
+    },
+    {
+      "id": 5,
+      "ssh_host": "apt176.apt.emulab.net",
+      "rdma_ip": "10.10.1.5",
+      "role": "client"
+    },
+    {
+      "id": 6,
+      "ssh_host": "apt186.apt.emulab.net",
+      "rdma_ip": "10.10.1.6",
+      "role": "client"
+    },
+    {
+      "id": 7,
+      "ssh_host": "apt177.apt.emulab.net",
+      "rdma_ip": "10.10.1.7",
+      "role": "client"
+    },
+    {
+      "id": 8,
+      "ssh_host": "apt182.apt.emulab.net",
+      "rdma_ip": "10.10.1.8",
+      "role": "client"
+    },
+    {
+      "id": 9,
+      "ssh_host": "apt147.apt.emulab.net",
+      "rdma_ip": "10.10.1.9",
+      "role": "client"
+    },
+    {
+      "id": 10,
+      "ssh_host": "apt149.apt.emulab.net",
+      "rdma_ip": "10.10.1.10",
+      "role": "client"
+    },
+    {
+      "id": 11,
+      "ssh_host": "apt152.apt.emulab.net",
+      "rdma_ip": "10.10.1.11",
+      "role": "client"
+    },
+    {
+      "id": 12,
+      "ssh_host": "apt138.apt.emulab.net",
+      "rdma_ip": "10.10.1.12",
+      "role": "client"
+    },
+    {
+      "id": 13,
+      "ssh_host": "apt141.apt.emulab.net",
+      "rdma_ip": "10.10.1.13",
+      "role": "client"
+    }
+  ],
+  "controller_node_id": 4,
+  "ssh_user": "tsengle"
+}

@@ -38,6 +38,13 @@ def exclusive_tuning(suite: dict, backend: str) -> dict:
     return tuning
 
 
+def exclusive_memory_nodes(topo: Topology, suite: dict) -> tuple[int, ...]:
+    count = suite.get("memory_shards", 3)
+    if type(count) is not int or not 1 <= count <= min(3, len(topo.replicas)):
+        raise ValueError("memory_shards must select one to three available replicas")
+    return topo.replicas[:count]
+
+
 def cases(suite: dict):
     allowed = {"cas", "mu", "handoff", *EXCLUSIVE_BACKENDS}
     if set(suite["backends"]) - allowed:
@@ -45,6 +52,9 @@ def cases(suite: dict):
     for key, bounds in (("read_atomic_depth", (1, 16)), ("shift_retry_base_ns", (0, 1000000))):
         if key in suite and (type(suite[key]) is not int or not bounds[0] <= suite[key] <= bounds[1]):
             raise ValueError(f"{key} must be an integer in {bounds[0]}..{bounds[1]}")
+    shards = suite.get("memory_shards", 3)
+    if type(shards) is not int or not 1 <= shards <= 3:
+        raise ValueError("memory_shards must be an integer in 1..3")
     if suite.get("cql_prefetch", "successor") not in ("successor", "ring"):
         raise ValueError("cql_prefetch must be successor or ring")
     locks = suite["locks"]
@@ -167,7 +177,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     if case["backend"] in EXCLUSIVE_BACKENDS:
         return ["./build/lock_exclusive_bench", arg("id", node.id), arg("peers", topo.peers_arg()),
                 arg("port", topo.tcp_port), arg("ib-port", topo.ib_port), arg("device", topo.device),
-                arg("memory-node", topo.replicas[0]), arg("backend", case["backend"]),
+                arg("memory-nodes", ",".join(map(str, exclusive_memory_nodes(topo, suite)))),
+                arg("backend", case["backend"]),
                 arg("workers", case["workers"]), arg("outstanding", case["outstanding"]),
                 arg("locks", case["locks"]), arg("distribution", case["distribution"]),
                 arg("warmup-seconds", suite["warmup_seconds"]), arg("seconds", suite["duration_seconds"]),
@@ -428,10 +439,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
     exclusive = not smoke and case["backend"] in EXCLUSIVE_BACKENDS
     if exclusive:
-        # Keep the same clients and use the Handoff leader as the single
-        # memory server. Spare replicas do not run idle benchmark clients.
-        active = (*topo.replicas[:1], *topo.clients)
-        topo = replace(topo, replicas=topo.replicas[:1],
+        memory_nodes = exclusive_memory_nodes(topo, suite)
+        active = (*memory_nodes, *topo.clients)
+        topo = replace(topo, replicas=memory_nodes,
                        nodes=tuple(node for node in topo.nodes if node.id in active))
     if fixed:
         # Every participant, including the future replacement, gets the same
@@ -449,7 +459,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     manifest = dict(case=case, name=name, valid=False, error=None,
                     nodes=[n.id for n in topo.nodes])
     if exclusive:
-        manifest["memory_node"] = topo.replicas[0]
+        manifest["memory_nodes"] = list(memory_nodes)
     if remote.dry_run:
         for node in topo.nodes:
             if case.get("resource_mode") == "poll":
@@ -524,6 +534,13 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                                   any(record.get(key) != value for key, value in
                                       exclusive_tuning(suite, case["backend"]).items())):
                     raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
+                if exclusive:
+                    per_shard = record.get("completed_by_shard", [])
+                    if (record.get("memory_nodes") != list(memory_nodes) or
+                        not isinstance(per_shard, list) or len(per_shard) != len(memory_nodes) or
+                        any(type(value) is not int or value < 0 for value in per_shard) or
+                        sum(per_shard) != record.get("completed")):
+                        raise ValueError(f"invalid exclusive shard accounting from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
                 if (record.get("latency_samples") != record["completed"] or

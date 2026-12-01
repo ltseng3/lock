@@ -8,6 +8,7 @@
 #include <chrono>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace lock::exclusive {
@@ -50,6 +51,38 @@ struct Layout {
     }
 };
 
+class MemoryShards {
+public:
+    explicit MemoryShards(std::vector<NodeId> nodes) : nodes_(std::move(nodes)) {
+        if (nodes_.empty() || nodes_.size() > 3)
+            throw std::invalid_argument("configure one to three memory nodes");
+        for (auto it = nodes_.begin(); it != nodes_.end(); ++it) {
+            const auto id = *it;
+            if (!id || id > 255 || std::find(nodes_.begin(), it, id) != it)
+                throw std::invalid_argument("memory node IDs must be distinct and in 1..255");
+            signature_ = (signature_ << 8) | id;
+        }
+    }
+
+    NodeId coordinator() const { return nodes_.front(); }
+    const std::vector<NodeId>& nodes() const { return nodes_; }
+    uint32_t signature() const { return signature_; }
+    bool contains(NodeId node) const {
+        return std::find(nodes_.begin(), nodes_.end(), node) != nodes_.end();
+    }
+    std::pair<NodeId, LockId> locate(LockId id) const {
+        const auto count = nodes_.size();
+        return {nodes_[id % count], id / count};
+    }
+    size_t lock_count(size_t total, size_t shard) const {
+        return total / nodes_.size() + (shard < total % nodes_.size());
+    }
+
+private:
+    std::vector<NodeId> nodes_;
+    uint32_t signature_ = 0;
+};
+
 struct Counters {
     uint64_t faa = 0, cas = 0, reads = 0, writes = 0;
     uint64_t read_bytes = 0;
@@ -59,13 +92,14 @@ struct Counters {
 
 struct Finished {
     size_t worker;
+    NodeId memory;
     Clock::time_point submitted, acquired, released;
 };
 
 template<Protocol protocol, class Network = rdma::Transport>
 class Client {
 public:
-    Client(Network& net, NodeId memory, size_t workers, Layout layout,
+    Client(Network& net, const MemoryShards& memory, size_t workers, Layout layout,
            uint32_t retry_base_ns = 0, uint64_t seed = 1)
         : net_(net), self_(net.self()), memory_(memory), layout_(layout),
           scratch_words_(layout.scratch_words()), workers_(workers),
@@ -83,7 +117,10 @@ public:
         auto& w = workers_[slot];
         if (w.phase != Phase::Idle) throw std::logic_error("worker already has a request");
         w.lock = lock;
-        w.offset = layout_.header(lock);
+        const auto [home, local_lock] = memory_.locate(lock);
+        w.memory = home;
+        w.local_lock = local_lock;
+        w.offset = layout_.header(local_lock);
         w.submitted = now;
         ++active_;
 
@@ -91,7 +128,7 @@ public:
             w.phase = Phase::CqlEnqueue;
             w.grant_seen = false;
             ++counters_.faa;
-            net_.fetch_add(memory_, result(slot), w.offset, 1, work_id(slot));
+            net_.fetch_add(w.memory, result(slot), w.offset, 1, work_id(slot));
         } else {
             w.request = make_request_id(self_, (++w.generation << kWorkerBits) | slot);
             w.successor = 0;
@@ -109,10 +146,12 @@ public:
             receive(event.peer, event.message);
             return;
         }
-        if (event.peer != memory_ || !event.work_id || event.work_id > workers_.size())
+        if (!event.work_id || event.work_id > workers_.size())
             throw std::runtime_error("unexpected lock work completion");
 
         const size_t slot = static_cast<size_t>(event.work_id - 1);
+        if (event.peer != workers_[slot].memory)
+            throw std::runtime_error("lock completion from the wrong memory shard");
         if constexpr (protocol == Protocol::DecLock)
             cql_completion(slot, event.kind);
         else
@@ -156,7 +195,8 @@ private:
     };
     struct Worker {
         Phase phase = Phase::Idle;
-        LockId lock = 0;
+        LockId lock = 0, local_lock = 0;
+        NodeId memory = 0;
         size_t offset = 0;
         Clock::time_point submitted{}, acquired{};
         uint64_t ticket = 0;
@@ -182,7 +222,7 @@ private:
 
     void finish(size_t slot) {
         auto& w = workers_[slot];
-        finished_.push_back({slot, w.submitted, w.acquired, Clock::now()});
+        finished_.push_back({slot, w.memory, w.submitted, w.acquired, Clock::now()});
         w.phase = Phase::Idle;
         --active_;
     }
@@ -210,16 +250,16 @@ private:
             // is known before the FAA. Keep the whole ring for A/B runs.
             const auto words = scratch_words_ - 1;
             const auto read_offset = layout_.full_ring_prefetch
-                ? w.offset + sizeof(uint64_t) : layout_.entry(w.lock, w.ticket + 1);
+                ? w.offset + sizeof(uint64_t) : layout_.entry(w.local_lock, w.ticket + 1);
             counters_.read_bytes += words * sizeof(uint64_t);
-            net_.fetch_add_read(memory_, result(slot), w.offset, kRouteMask,
+            net_.fetch_add_read(w.memory, result(slot), w.offset, kRouteMask,
                                 {result(slot) + 1, words}, read_offset, work_id(slot));
         } else if (w.successor) {
             shift_grant(slot);
         } else {
             w.phase = Phase::ShiftClear;
             ++counters_.cas;
-            net_.compare_swap(memory_, result(slot), w.offset, w.request, 0, work_id(slot));
+            net_.compare_swap(w.memory, result(slot), w.offset, w.request, 0, work_id(slot));
         }
     }
 
@@ -243,7 +283,7 @@ private:
             ++counters_.writes;
             const uint64_t entry = (w.ticket << kRouteBits) |
                                    (static_cast<uint64_t>(self_) << kWorkerBits) | slot;
-            net_.write_inline(memory_, entry, layout_.entry(w.lock, w.ticket),
+            net_.write_inline(w.memory, entry, layout_.entry(w.local_lock, w.ticket),
                               work_id(slot));
             return;
         }
@@ -290,7 +330,7 @@ private:
             ++counters_.reads;
             ++counters_.refetches;
             counters_.read_bytes += sizeof(uint64_t);
-            net_.read_word(memory_, result(slot), layout_.entry(w.lock, w.next_ticket),
+            net_.read_word(w.memory, result(slot), layout_.entry(w.local_lock, w.next_ticket),
                            work_id(slot));
         }
     }
@@ -298,7 +338,7 @@ private:
     void shift_enqueue(size_t slot) {
         const auto& w = workers_[slot];
         ++counters_.cas;
-        net_.compare_swap(memory_, result(slot), w.offset, w.expected, w.request, work_id(slot));
+        net_.compare_swap(w.memory, result(slot), w.offset, w.expected, w.request, work_id(slot));
     }
 
     void schedule_retry(size_t slot) {
@@ -392,7 +432,8 @@ private:
     }
 
     Network& net_;
-    NodeId self_, memory_;
+    NodeId self_;
+    MemoryShards memory_;
     Layout layout_;
     size_t scratch_words_;
     std::vector<Worker> workers_;

@@ -236,12 +236,25 @@ Zipf 0.99 loads are 20 and 80.
 
 Fixed-deadline Handoff uses four lanes, leader-only release markers, frontier
 coalescing, and batched release ACKs. Its three replicas run on the allocated
-server nodes. The exclusive baselines from
-`bench/declock-shiftlock-fast-path` use node 1, the Handoff leader host, as
-their single memory node. DecLock uses the exclusive CQL path with a ring
-sized for the trial's outstanding requests. The ShiftLock variant uses
-standard CAS and RC peer handoff with an exclusive tail queue. These are
-steady-state measurements of the repo's available implementations.
+server nodes. DecLock and ShiftLock also use all three replica hosts by
+default. Lock ID `k` lives on replica index `k % 3` at local index `k / 3`
+(integer division). Each client uses one RC QP per memory node, and all
+operations for a lock go to its home. The first replica coordinates startup
+and shutdown. Its peers host their shards until all clients have drained.
+
+DecLock uses the exclusive CQL path with a ring sized for the trial's
+outstanding requests. ShiftLock uses standard CAS and RC peer handoff with
+an exclusive tail queue. A hot lock still uses one memory node, so
+sharding spreads independent lock traffic and leaves contention on that
+lock intact. Client results record the ordered `memory_nodes` list and
+`completed_by_shard` in the same order. These counts sum to each client's
+measured completed pairs.
+
+For a single-server A/B run, add `--exclusive-memory-shards 1` to the
+campaign command. Individual suites can set `"memory_shards": 1` or
+`"memory_shards": 3`. For direct launches, pass the same ordered
+`--memory-nodes=1,2,3` on each node. The existing `--memory-node=1`
+syntax selects a single server.
 
 The bundle includes goodput and worst-client acquisition p99 plots,
 per-trial CSVs, manifests with active nodes, and raw logs. The baseline

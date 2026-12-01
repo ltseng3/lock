@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -22,7 +23,7 @@ using rdma::CompletionKind;
 
 struct Settings {
     Protocol protocol;
-    NodeId memory;
+    MemoryShards memory;
     size_t workers;
     size_t outstanding;
     size_t locks;
@@ -48,6 +49,26 @@ uint64_t bounded(const Options& opt, const std::string& key,
     return value;
 }
 
+MemoryShards memory_shards(const Options& opt) {
+    if (!opt.has("memory-nodes"))
+        return MemoryShards({static_cast<NodeId>(bounded(opt, "memory-node", 1, 1, 255))});
+    if (opt.has("memory-node"))
+        throw std::invalid_argument("use one of --memory-node or --memory-nodes");
+    const auto spec = opt.require("memory-nodes");
+    if (spec.empty() || spec.front() == ',' || spec.back() == ',' ||
+        spec.find(",,") != std::string::npos)
+        throw std::invalid_argument("--memory-nodes needs comma-separated node IDs");
+    std::vector<NodeId> nodes;
+    for (const auto& value : opt.list("memory-nodes")) {
+        NodeId id = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), id);
+        if (error != std::errc{} || end != value.data() + value.size())
+            throw std::invalid_argument("invalid --memory-nodes node ID");
+        nodes.push_back(id);
+    }
+    return MemoryShards(std::move(nodes));
+}
+
 template<class Handle, class Done>
 void wait_control(rdma::Transport& net, Clock::time_point deadline, Handle handle, Done done) {
     std::vector<Completion> batch;
@@ -66,7 +87,7 @@ Message ready_message(NodeId self, const Settings& settings) {
     ready.flags = static_cast<uint32_t>(settings.protocol) |
                   (settings.full_ring_prefetch ? 1u << 7 : 0) |
                   (settings.retry_base_ns << 8);
-    ready.position = settings.locks;
+    ready.position = settings.locks | (uint64_t{settings.memory.signature()} << 32);
     ready.value = settings.workers;
     ready.request = settings.outstanding;
     ready.lock_id = settings.warmup.count();
@@ -76,22 +97,20 @@ Message ready_message(NodeId self, const Settings& settings) {
     return ready;
 }
 
-void run_memory(rdma::Transport& net, const Settings& settings,
-                const std::vector<rdma::Peer>& peers) {
-    std::array<bool, 256> is_client{};
-    for (const auto& peer : peers)
-        is_client[peer.id] = peer.id != net.self();
-    const auto clients = peers.size() - 1;
+void run_coordinator(rdma::Transport& net, const Settings& settings,
+                     const std::vector<rdma::Peer>& peers) {
+    const auto clients = peers.size() - settings.memory.nodes().size();
     const auto reference = ready_message(net.self(), settings);
 
-    const auto receive_from_all = [&](Kind expected, seconds timeout) {
+    const auto receive_from = [&](Kind expected, size_t participants, seconds timeout) {
         std::array<bool, 256> received{};
         size_t count = 0;
         wait_control(net, Clock::now() + timeout, [&](const Completion& c) {
             if (c.kind == CompletionKind::Send) return;
             const auto& m = c.message;
             if (c.kind != CompletionKind::Receive || m.sender != c.peer ||
-                !is_client[c.peer] || received[c.peer] || message_kind(m) != expected)
+                (expected == Kind::Stop && settings.memory.contains(c.peer)) ||
+                received[c.peer] || message_kind(m) != expected)
                 throw std::runtime_error("unexpected memory-node barrier message");
             if (expected == Kind::Ready &&
                 (m.flags != reference.flags || m.position != reference.position ||
@@ -101,32 +120,32 @@ void run_memory(rdma::Transport& net, const Settings& settings,
                 throw std::runtime_error("exclusive benchmark options disagree across nodes");
             received[c.peer] = true;
             ++count;
-        }, [&] { return count == clients; });
+        }, [&] { return count == participants; });
     };
 
-    receive_from_all(Kind::Ready, settings.timeout);
+    receive_from(Kind::Ready, peers.size() - 1, settings.timeout);
     for (const auto& peer : peers)
-        if (is_client[peer.id]) net.send(peer.id, message(Kind::Start, net.self()));
-    receive_from_all(Kind::Stop, settings.warmup + settings.duration + 2 * settings.timeout);
+        if (!settings.memory.contains(peer.id)) net.send(peer.id, message(Kind::Start, net.self()));
+    receive_from(Kind::Stop, clients, settings.warmup + settings.duration + 2 * settings.timeout);
 
     constexpr WorkId done_id = 1;
     for (const auto& peer : peers)
-        if (is_client[peer.id]) net.send(peer.id, message(Kind::Stop, net.self()), done_id);
+        if (peer.id != net.self()) net.send(peer.id, message(Kind::Stop, net.self()), done_id);
     size_t sent = 0;
     wait_control(net, Clock::now() + settings.timeout, [&](const Completion& c) {
         if (c.kind != CompletionKind::Send)
             throw std::runtime_error("unexpected completion at final barrier");
         if (c.work_id == done_id) ++sent;
-    }, [&] { return sent == clients; });
+    }, [&] { return sent == peers.size() - 1; });
 }
 
-void wait_from_memory(rdma::Transport& net, const Settings& settings, Kind expected) {
+void wait_from_coordinator(rdma::Transport& net, NodeId coordinator, Kind expected,
+                           seconds timeout) {
     bool received = false;
-    const auto timeout = expected == Kind::Stop ? 2 * settings.timeout : settings.timeout;
     wait_control(net, Clock::now() + timeout, [&](const Completion& c) {
         if (c.kind == CompletionKind::Send) return;
-        if (c.kind != CompletionKind::Receive || c.peer != settings.memory ||
-            c.message.sender != settings.memory || received || message_kind(c.message) != expected)
+        if (c.kind != CompletionKind::Receive || c.peer != coordinator ||
+            c.message.sender != coordinator || received || message_kind(c.message) != expected)
             throw std::runtime_error("unexpected client barrier message");
         received = true;
     }, [&] { return received; });
@@ -146,8 +165,9 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
                                                  settings.sample_capacity));
     std::vector<Completion> batch;
     batch.reserve(64);
-    net.send(settings.memory, ready_message(net.self(), settings));
-    wait_from_memory(net, settings, Kind::Start);
+    const auto coordinator = settings.memory.coordinator();
+    net.send(coordinator, ready_message(net.self(), settings));
+    wait_from_coordinator(net, coordinator, Kind::Start, settings.timeout);
 
     const auto measurement_start_unix_ns = duration_cast<nanoseconds>(
         system_clock::now().time_since_epoch() + settings.warmup).count();
@@ -161,6 +181,7 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     for (size_t slot = 0; slot < settings.slots(); ++slot) submit(slot);
 
     size_t total_completed = 0;
+    std::array<size_t, 256> pairs_by_memory{};
     uint32_t polls = 0;
     while (engine.active()) {
         net.poll_into(batch);
@@ -169,9 +190,11 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
         engine.progress_retries();
         for (const auto& done : engine.finished()) {
             // Match Handoff accounting: the entire pair must lie in the measurement window.
-            if (done.submitted >= begin && done.released <= deadline)
+            if (done.submitted >= begin && done.released <= deadline) {
                 samples.record(duration_cast<nanoseconds>(done.acquired - done.submitted).count(),
                                duration_cast<nanoseconds>(done.released - done.submitted).count());
+                ++pairs_by_memory[done.memory];
+            }
             ++total_completed;
             if (Clock::now() < deadline) submit(done.worker);
         }
@@ -181,8 +204,8 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     }
 
     // Wait for every client to drain so peer QPs outlive their final handoffs.
-    net.send(settings.memory, message(Kind::Stop, net.self()));
-    wait_from_memory(net, settings, Kind::Stop);
+    net.send(coordinator, message(Kind::Stop, net.self()));
+    wait_from_coordinator(net, coordinator, Kind::Stop, 2 * settings.timeout);
     const auto latency = samples.summarize();
     const auto& ops = engine.counters();
     std::cout << "RESULT {\"backend\":\"" << (protocol == Protocol::DecLock ? "declock" : "shiftlock")
@@ -214,7 +237,14 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
               << ",\"cas_enqueue_retries\":" << ops.enqueue_retries
               << ",\"cas_clear_misses\":" << ops.clear_misses
               << ",\"cql_refetches\":" << ops.refetches << ",\"peer_sends\":" << ops.peer_sends
-              << ",\"local_notifications\":" << ops.local_notifications << '}' << std::endl;
+              << ",\"local_notifications\":" << ops.local_notifications << ",\"memory_nodes\":[";
+    const auto& nodes = settings.memory.nodes();
+    for (size_t i = 0; i < nodes.size(); ++i)
+        std::cout << (i ? "," : "") << nodes[i];
+    std::cout << "],\"completed_by_shard\":[";
+    for (size_t i = 0; i < nodes.size(); ++i)
+        std::cout << (i ? "," : "") << pairs_by_memory[nodes[i]];
+    std::cout << "]}" << std::endl;
 }
 
 } // namespace
@@ -240,7 +270,7 @@ int main(int argc, char** argv) {
 
         const Settings settings{
             backend == "declock" ? Protocol::DecLock : Protocol::ShiftLock,
-            static_cast<NodeId>(bounded(opt, "memory-node", 1, 1, 255)),
+            memory_shards(opt),
             static_cast<size_t>(bounded(opt, "workers", 1, 1, kMaxWorkers)),
             static_cast<size_t>(bounded(opt, "outstanding", 1, 1, kMaxWorkers)),
             static_cast<size_t>(bounded(opt, "locks", 1, 1, 10000000)),
@@ -263,25 +293,30 @@ int main(int argc, char** argv) {
         cfg.tcp_port = static_cast<uint16_t>(bounded(opt, "port", 18515, 1, 65535));
         cfg.ib_port = static_cast<uint8_t>(bounded(opt, "ib-port", 1, 1, 255));
         cfg.device = opt.get("device", "");
-        cfg.atomic_memory_node = settings.memory;
+        cfg.atomic_memory_nodes = settings.memory.nodes();
         cfg.read_atomic_depth = settings.read_atomic_depth;
         cfg.receive_depth = static_cast<uint32_t>(std::max<size_t>(128, 2 * settings.slots()));
         const auto has_peer = [&](NodeId id) {
             return std::any_of(cfg.peers.begin(), cfg.peers.end(),
                                [=](const auto& peer) { return peer.id == id; });
         };
-        if (cfg.peers.size() < 2 || !has_peer(cfg.self) || !has_peer(settings.memory))
-            throw std::invalid_argument("--peers must contain this node, memory and at least one client");
+        const auto& memory = settings.memory.nodes();
+        if (cfg.peers.size() <= memory.size() || !has_peer(cfg.self) ||
+            !std::all_of(memory.begin(), memory.end(), has_peer))
+            throw std::invalid_argument("--peers must contain this node, all memory nodes and a client");
 
-        Layout layout(settings.protocol, settings.slots() * (cfg.peers.size() - 1),
-                      settings.full_ring_prefetch);
+        const auto clients = cfg.peers.size() - memory.size();
+        Layout layout(settings.protocol, settings.slots() * clients, settings.full_ring_prefetch);
+        const auto table_end = [&](size_t shard) {
+            return layout.header(static_cast<LockId>(settings.memory.lock_count(settings.locks, shard)));
+        };
         // The transport uses the final 16 MiB for local registered scratch.
         constexpr size_t scratch_bytes = 16ULL * 1024 * 1024;
-        if (cfg.self == settings.memory) {
+        const auto shard = std::find(memory.begin(), memory.end(), cfg.self);
+        if (shard != memory.end()) {
             cfg.memory_bytes = 1024 * 1024 * bounded(opt, "memory-mib", 128, 65,
                                                        std::numeric_limits<size_t>::max() >> 20);
-            if (layout.header(static_cast<LockId>(settings.locks)) >
-                cfg.memory_bytes - scratch_bytes)
+            if (table_end(shard - memory.begin()) > cfg.memory_bytes - scratch_bytes)
                 throw std::invalid_argument("lock table does not fit: increase --memory-mib");
         } else if (settings.slots() * layout.scratch_words() * sizeof(uint64_t) > scratch_bytes) {
             throw std::invalid_argument("queue prefetch buffers exceed registered client scratch");
@@ -291,12 +326,17 @@ int main(int argc, char** argv) {
         rdma::Transport net(std::move(cfg));
         net.connect();
         std::cout << "READY node=" << net.self() << std::endl;
-        if (net.self() == settings.memory) {
-            run_memory(net, settings, peers);
+        const auto coordinator = settings.memory.coordinator();
+        if (net.self() == coordinator) {
+            run_coordinator(net, settings, peers);
+        } else if (shard != memory.end()) {
+            net.send(coordinator, ready_message(net.self(), settings));
+            wait_from_coordinator(net, coordinator, Kind::Stop,
+                                  settings.warmup + settings.duration + 3 * settings.timeout);
         } else {
-            if (layout.header(static_cast<LockId>(settings.locks)) >
-                net.remote_memory_bytes(settings.memory) - scratch_bytes)
-                throw std::runtime_error("remote lock table does not fit memory registration");
+            for (size_t i = 0; i < memory.size(); ++i)
+                if (table_end(i) > net.remote_memory_bytes(memory[i]) - scratch_bytes)
+                    throw std::runtime_error("remote lock shard does not fit memory registration");
             if (settings.protocol == Protocol::DecLock)
                 run_client<Protocol::DecLock>(net, settings, layout);
             else

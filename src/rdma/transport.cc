@@ -184,10 +184,12 @@ struct Transport::Impl {
             throw std::invalid_argument("communication batch must be 1..64");
         if (cfg.receive_depth < 2 || cfg.receive_depth > 1024)
             throw std::invalid_argument("receive depth must be 2..1024");
-        if (!cfg.read_atomic_depth || (cfg.read_atomic_depth > 1 &&
-            std::none_of(cfg.peers.begin(), cfg.peers.end(),
-                         [&](const Peer& peer) { return peer.id == cfg.atomic_memory_node; })))
-            throw std::invalid_argument("invalid read/atomic depth or memory node");
+        if (!cfg.read_atomic_depth || (cfg.read_atomic_depth > 1 && cfg.atomic_memory_nodes.empty()))
+            throw std::invalid_argument("invalid read/atomic depth or memory nodes");
+        for (const auto id : cfg.atomic_memory_nodes)
+            if (std::none_of(cfg.peers.begin(), cfg.peers.end(),
+                             [id](const Peer& peer) { return peer.id == id; }))
+                throw std::invalid_argument("unknown read/atomic memory node");
         int count = 0;
         ibv_device** devices = ibv_get_device_list(&count);
         if (!devices) throw std::runtime_error("ibv_get_device_list failed");
@@ -431,8 +433,11 @@ struct Transport::Impl {
     void handshake(int fd, NodeId expected) {
         auto& c = conn(expected);
         const size_t lanes = c.extra_qps.size() + 1;
-        const uint8_t depth = cfg.self == cfg.atomic_memory_node || expected == cfg.atomic_memory_node
-                              ? cfg.read_atomic_depth : 1;
+        const auto is_memory = [&](NodeId id) {
+            return std::find(cfg.atomic_memory_nodes.begin(), cfg.atomic_memory_nodes.end(), id)
+                   != cfg.atomic_memory_nodes.end();
+        };
+        const auto depth = is_memory(cfg.self) != is_memory(expected) ? cfg.read_atomic_depth : uint8_t{1};
         // Zero in the high byte encodes depth one, preserving the existing bootstrap.
         const auto features = static_cast<uint32_t>(lanes) |
                               (cfg.recover_disconnects ? 1u << 16 : 0) |

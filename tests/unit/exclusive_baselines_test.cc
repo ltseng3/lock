@@ -30,10 +30,13 @@ struct Work {
 };
 
 struct Fabric {
-    explicit Fabric(Layout layout) : memory(layout.bytes_per_lock() / sizeof(uint64_t)) {}
+    explicit Fabric(Layout layout, size_t locks = 1) {
+        for (auto& region : memory)
+            region.resize(locks * layout.bytes_per_lock() / sizeof(uint64_t));
+    }
 
-    uint64_t& at(size_t offset) {
-        return memory.at((offset - rdma::kLogOffset) / sizeof(uint64_t));
+    uint64_t& at(size_t offset, NodeId node = 1) {
+        return memory.at(node).at((offset - rdma::kLogOffset) / sizeof(uint64_t));
     }
     bool pending(NodeId from, Verb verb) const {
         return std::any_of(work.begin(), work.end(), [=](const Work& w) {
@@ -51,24 +54,24 @@ struct Fabric {
         switch (verb) {
         case Verb::Cas:
             result.kind = CompletionKind::CompareSwap;
-            *w.result = at(w.offset);
-            if (*w.result == w.expected) at(w.offset) = w.value;
+            *w.result = at(w.offset, w.to);
+            if (*w.result == w.expected) at(w.offset, w.to) = w.value;
             break;
         case Verb::Faa:
         case Verb::Dequeue:
             result.kind = verb == Verb::Faa ? CompletionKind::FetchAdd : CompletionKind::Read;
-            *w.result = at(w.offset);
-            at(w.offset) += w.value;
+            *w.result = at(w.offset, w.to);
+            at(w.offset, w.to) += w.value;
             for (size_t i = 0; i < w.prefetch.size(); ++i)
-                w.prefetch[i] = at(w.read_offset + i * sizeof(uint64_t));
+                w.prefetch[i] = at(w.read_offset + i * sizeof(uint64_t), w.to);
             break;
         case Verb::Read:
             result.kind = CompletionKind::Read;
-            *w.result = at(w.offset);
+            *w.result = at(w.offset, w.to);
             break;
         case Verb::Write:
             result.kind = CompletionKind::Write;
-            at(w.offset) = w.value;
+            at(w.offset, w.to) = w.value;
             break;
         case Verb::Send:
             events[w.to].push_back({CompletionKind::Receive, w.from, 0, 0, w.message});
@@ -90,9 +93,9 @@ struct Fabric {
         client.drain_local();
     }
 
-    std::vector<uint64_t> memory;
+    std::array<std::vector<uint64_t>, 6> memory;
     std::deque<Work> work;
-    std::array<std::deque<Completion>, 4> events;
+    std::array<std::deque<Completion>, 6> events;
 };
 
 struct Network {
@@ -133,18 +136,56 @@ struct Network {
 
 template<Protocol protocol>
 struct Trial {
-    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0)
-        : layout(protocol, 2, full_ring), fabric(layout), a{fabric, 2, {}}, b{fabric, 3, {}},
-          first(a, 1, 1, layout, retry_base_ns), second(b, 1, 1, layout, retry_base_ns) {}
+    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0, bool sharded = false)
+        : layout(protocol, 2, full_ring), fabric(layout, 2), a{fabric, 2, {}}, b{fabric, 3, {}},
+          shards(sharded ? MemoryShards({1, 4, 5}) : MemoryShards({1})), lock(sharded ? 5 : 0),
+          first(a, shards, 1, layout, retry_base_ns), second(b, shards, 1, layout, retry_base_ns) {}
 
     Layout layout;
     Fabric fabric;
     Network a, b;
+    MemoryShards shards;
+    LockId lock;
     Client<protocol, Network> first, second;
 
-    void submit_first() { first.submit(0, 0, Clock::now()); }
-    void submit_second() { second.submit(0, 0, Clock::now()); }
+    void submit_first() { first.submit(0, lock, Clock::now()); }
+    void submit_second() { second.submit(0, lock, Clock::now()); }
 };
+
+template<Protocol protocol>
+void sharded_round_trips() {
+    const MemoryShards shards({3, 1, 2});
+    const Layout layout(protocol, 2);
+    Fabric fabric(layout, 2);
+    Network net{fabric, 4, {}};
+    Client<protocol, Network> client(net, shards, 1, layout);
+    constexpr auto acquire = protocol == Protocol::DecLock ? Verb::Faa : Verb::Cas;
+    constexpr auto acquire_cqe = protocol == Protocol::DecLock
+        ? CompletionKind::FetchAdd : CompletionKind::CompareSwap;
+    constexpr auto release = protocol == Protocol::DecLock ? Verb::Dequeue : Verb::Cas;
+    constexpr auto release_cqe = protocol == Protocol::DecLock
+        ? CompletionKind::Read : CompletionKind::CompareSwap;
+    const std::array<NodeId, 3> expected{3, 1, 2};
+    expect(shards.lock_count(5, 0) == 2 && shards.lock_count(5, 1) == 2 &&
+           shards.lock_count(5, 2) == 1, "uneven shard size is incorrect");
+    for (size_t i = 0; i < expected.size(); ++i) {
+        client.submit(0, static_cast<LockId>(3 + i), Clock::now());
+        expect(fabric.work.front().to == expected[i] && fabric.work.front().offset == layout.header(1),
+               "acquire did not use the expected shard and local offset");
+        fabric.execute(4, acquire);
+        fabric.deliver(4, acquire_cqe, client);
+        expect(fabric.work.front().to == expected[i] && fabric.work.front().offset == layout.header(1),
+               "release did not use the same shard");
+        if constexpr (protocol == Protocol::DecLock)
+            expect(fabric.work.front().read_offset == layout.entry(1, 1),
+                   "release did not target the shard-local successor slot");
+        fabric.execute(4, release);
+        fabric.deliver(4, release_cqe, client);
+        expect(client.finished().size() == 1 && client.finished().front().memory == expected[i],
+               "completed pair was attributed to the wrong shard");
+        client.clear_finished();
+    }
+}
 
 void uncontended_paths() {
     for (const bool full_ring : {false, true}) {
@@ -176,10 +217,11 @@ void uncontended_paths() {
 }
 
 void cql_delayed_publication() {
-    Trial<Protocol::DecLock> t;
+    Trial<Protocol::DecLock> t(false, 0, true);
     auto& f = t.fabric;
-    f.at(t.layout.header(0)) = uint64_t{2} << kRouteBits;
-    f.at(t.layout.entry(0, 3)) = (uint64_t{1} << kRouteBits) | (uint64_t{3} << 8);
+    const auto [home, local] = t.shards.locate(t.lock);
+    f.at(t.layout.header(local), home) = uint64_t{2} << kRouteBits;
+    f.at(t.layout.entry(local, 3), home) = (uint64_t{1} << kRouteBits) | (uint64_t{3} << 8);
 
     t.submit_first();
     f.execute(2, Verb::Faa);
@@ -204,13 +246,14 @@ void cql_delayed_publication() {
     f.execute(3, Verb::Dequeue);
     f.deliver(3, CompletionKind::Read, t.second);
     expect(t.first.finished().size() == 1 && t.second.finished().size() == 1 &&
-           f.at(t.layout.header(0)) == (uint64_t{4} << kRouteBits),
+           f.at(t.layout.header(local), home) == (uint64_t{4} << kRouteBits),
            "CQL failed to transfer and drain");
 }
 
 void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
-    Trial<Protocol::ShiftLock> t(false, retry_base_ns);
+    Trial<Protocol::ShiftLock> t(false, retry_base_ns, true);
     auto& f = t.fabric;
+    const auto [home, local] = t.shards.locate(t.lock);
     t.submit_first();
     f.execute(2, Verb::Cas);
     if (!notify_early) f.deliver(2, CompletionKind::CompareSwap, t.first);
@@ -224,7 +267,7 @@ void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
         expect(!f.pending(3, Verb::Cas), "paced retry posted before the deadline");
         t.second.progress_retries(Clock::now() + std::chrono::milliseconds(1));
     }
-    expect(f.pending(3, Verb::Cas) && f.work.back().verb == Verb::Cas && f.work.back().expected == f.at(t.layout.header(0)),
+    expect(f.pending(3, Verb::Cas) && f.work.back().verb == Verb::Cas && f.work.back().expected == f.at(t.layout.header(local), home),
            "retry did not reuse the returned tail");
     f.execute(3, Verb::Cas);
     f.deliver(3, CompletionKind::CompareSwap, t.second);
@@ -248,11 +291,13 @@ void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
     f.execute(3, Verb::Cas);
     f.deliver(3, CompletionKind::CompareSwap, t.second);
     expect(t.first.finished().size() == 1 && t.second.finished().size() == 1 &&
-           f.at(t.layout.header(0)) == 0, "ShiftLock failed to transfer and drain");
+           f.at(t.layout.header(local), home) == 0, "ShiftLock failed to transfer and drain");
 }
 } // namespace
 
 int main() {
+    sharded_round_trips<Protocol::DecLock>();
+    sharded_round_trips<Protocol::ShiftLock>();
     uncontended_paths();
     cql_delayed_publication();
     shift_delayed_successor(false, 0);

@@ -47,8 +47,8 @@ struct Config {
     std::string device;
     size_t memory_bytes = kDefaultMemoryBytes;
     uint32_t receive_depth = 128;
-    // Optional depth experiment on links to one memory node.
-    NodeId atomic_memory_node = 0;
+    // Optional depth experiment on client-to-memory links.
+    std::vector<NodeId> atomic_memory_nodes;
     uint8_t read_atomic_depth = 1;
     // Leader-only Mu configuration: these peer QPs get a dedicated
     // replication CQ, separate from the client-communication CQ.

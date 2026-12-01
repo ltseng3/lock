@@ -1,0 +1,29 @@
+{
+  "name": "fixed-handoff-reader-cohort",
+  "backends": ["handoff"],
+  "locks": 1000,
+  "distributions": ["zipf_0.99"],
+  "workers": [4],
+  "outstanding": [8],
+  "replicas": 3,
+  "mu_lanes": 2,
+  "prepared_window": 64,
+  "handoff_inflight_window": 256,
+  "replication_batch": 16,
+  "handoff_marker_batch": 16,
+  "critical_section_ops": 1,
+  "handoff_read_percent": 90,
+  "handoff_local_cohort_max": 4,
+  "warmup_seconds": 1,
+  "duration_seconds": 4,
+  "watchdog_seconds": 30,
+  "repetitions": 1,
+  "seed": 2026,
+  "fixed_handoff": {
+    "lease_us": 50000,
+    "clock_error_us": 1000,
+    "work_bound_us": 5000,
+    "release_markers": "leader",
+    "batch_release_acks": true
+  }
+}

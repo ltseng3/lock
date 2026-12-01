@@ -68,7 +68,9 @@ def cases(suite: dict):
         case = dict(backend=backend, distribution=distribution,
                     workers=workers, outstanding=outstanding, repeat=repeat,
                     locks=locks, critical_section_ops=critical_section_ops,
-                    handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)))
+                    handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)),
+                    handoff_read_percent=suite.get("handoff_read_percent", 0),
+                    handoff_local_cohort_max=suite.get("handoff_local_cohort_max", 0))
         if modes := suite.get("resource_modes"):
             # Adjacent modes use the same workload seed. Rotate their order across repeats.
             offset = repeat % len(modes)
@@ -105,6 +107,16 @@ def validate_resource_modes(suite: dict) -> None:
 
 def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
     config = suite.get("fixed_handoff")
+    read_percent = suite.get("handoff_read_percent", 0)
+    cohort_max = suite.get("handoff_local_cohort_max", 0)
+    if type(read_percent) is not int or not 0 <= read_percent <= 100:
+        raise ValueError("handoff_read_percent must be an integer in 0..100")
+    if type(cohort_max) is not int or not 0 <= cohort_max <= 16:
+        raise ValueError("handoff_local_cohort_max must be an integer in 0..16")
+    if read_percent and (config is None or suite.get("critical_section_ops", 1) != 1):
+        raise ValueError("protected reads require fixed Handoff and critical_section_ops=1")
+    if cohort_max and not read_percent:
+        raise ValueError("Handoff local cohorts require a nonzero read percentage")
     marker_batch = suite.get("handoff_marker_batch", 1)
     if type(marker_batch) is not int or not 1 <= marker_batch <= 16:
         raise ValueError("handoff_marker_batch must be an integer in 1..16")
@@ -212,6 +224,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         if node.role == "client":
             common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
             common.append(arg("handoff-release-markers", fixed.get("release_markers", "all")))
+            common.append(arg("handoff-read-percent", case.get("handoff_read_percent", 0)))
+            common.append(arg("handoff-local-cohort-max", case.get("handoff_local_cohort_max", 0)))
             if suite.get("handoff_recovery_trace", False):
                 common.append(arg("handoff-recovery-trace", 1))
     common += [
@@ -527,6 +541,18 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
+                read_percent = case.get("handoff_read_percent", 0)
+                cohort_max = case.get("handoff_local_cohort_max", 0)
+                reads = record.get("protected_reads", 0)
+                borrowed = record.get("borrowed_reads", 0)
+                if (record.get("handoff_read_percent", 0) != read_percent or
+                        record.get("handoff_local_cohort_max", 0) != cohort_max or
+                        type(reads) is not int or type(borrowed) is not int or
+                        not 0 <= borrowed <= reads <= record["completed"] or
+                        (cohort_max <= 1 and borrowed != 0) or
+                        (read_percent == 0 and reads != 0) or
+                        (read_percent == 100 and reads != record["completed"])):
+                    raise ValueError(f"invalid Handoff read or cohort accounting from node {node_id}")
                 if (record.get("latency_samples") != record["completed"] or
                         record.get("latency_sample_capacity") != suite["latency_sample_capacity"] or
                         record["completed"] > record["latency_sample_capacity"]):
@@ -650,7 +676,11 @@ def main() -> int:
     ap.add_argument("--locks", type=int, choices=range(1, MAX_BENCHMARK_LOCKS + 1),
                     metavar=f"1..{MAX_BENCHMARK_LOCKS}", help="Override number of locks")
     ap.add_argument("--critical-section-ops", type=int, choices=(0, 1),
-                    help="0: immediate release; 1: one completed 8-byte WRITE (default)")
+                    help="0: immediate release; 1: one completed 8-byte data operation (default)")
+    ap.add_argument("--handoff-read-percent", type=int, metavar="0..100",
+                    help="percentage of fixed Handoff protected operations that are READs")
+    ap.add_argument("--handoff-local-cohort-max", type=int, metavar="0..16",
+                    help="operations per remote grant, including the representative (0 disables local queuing)")
     ap.add_argument("--warmup-seconds", type=int, help="Override suite warmup")
     ap.add_argument("--duration-seconds", type=int, help="Override suite measurement")
     ap.add_argument("--latency-sample-capacity", type=int,
@@ -682,6 +712,9 @@ def main() -> int:
     if args.critical_section_ops is not None:
         suite["critical_section_ops"] = args.critical_section_ops
     suite.setdefault("critical_section_ops", 1)
+    for key in ("handoff_read_percent", "handoff_local_cohort_max"):
+        if getattr(args, key) is not None:
+            suite[key] = getattr(args, key)
     if args.profile_leader:
         suite["profile_leader"] = True
     for key, maximum, default in (("replication_batch", 16, 8),

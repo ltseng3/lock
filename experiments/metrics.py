@@ -16,6 +16,7 @@ SUMMARY_FIELDS = (
     "handoffs_sent", "handoffs_received", "late_next",
     "activation_by_read", "activation_by_handoff",
     "read_attempts", "local_probes", "read_misses", "read_skipped", "redundant_handoffs",
+    "handoff_read_percent", "handoff_local_cohort_max", "protected_reads", "borrowed_reads",
 )
 
 
@@ -32,8 +33,10 @@ def summarize(case: dict, results: list[dict]) -> dict:
            ("backend", "distribution", "workers", "outstanding", "repeat",
             "locks", "critical_section_ops")},
         "handoff_gc": case.get("handoff_gc", 0),
+        "handoff_read_percent": case.get("handoff_read_percent", 0),
+        "handoff_local_cohort_max": case.get("handoff_local_cohort_max", 0),
         **{key: sum(r.get(key, 0) for r in results) for key in
-           ("gc_next_reclaimed", "gc_ack_records", "gc_ack_messages")},
+           ("gc_next_reclaimed", "gc_ack_records", "gc_ack_messages", "protected_reads", "borrowed_reads")},
         "clients": len(results),
         "completed": sum(r["completed"] for r in results),
         "aggregate_pairs_per_second": sum(rates),
@@ -80,6 +83,11 @@ def format_summary(s: dict) -> str:
             f" gc={s['handoff_gc']} gc-next={s['gc_next_reclaimed']}"
             f" gc-records={s['gc_ack_records']} gc-messages={s['gc_ack_messages']}"
         )
+        if s["handoff_read_percent"]:
+            message += (
+                f" read-pct={s['handoff_read_percent']} cohort-max={s['handoff_local_cohort_max']}"
+                f" protected-reads={s['protected_reads']} borrowed-reads={s['borrowed_reads']}"
+            )
     return message
 
 

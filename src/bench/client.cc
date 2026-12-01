@@ -35,14 +35,24 @@ uint64_t nanos(std::chrono::steady_clock::duration d) {
 } // namespace
 ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
     : net_(net), cfg_(std::move(cfg)),
-      ops_(cfg_.outstanding * cfg_.workers) {
+      ops_(cfg_.outstanding * cfg_.workers),
+      read_mix_(cfg_.seed ^ (uint64_t{cfg_.self} << 16)) {
     if (cfg_.workers < 1 || cfg_.workers > 16 ||
         cfg_.outstanding * cfg_.workers > 512)
         throw std::invalid_argument("workers * outstanding must be 1..512");
     if (cfg_.critical_section_ops > 1)
         throw std::invalid_argument("critical-section-ops must be 0 or 1");
+    if (cfg_.handoff_read_percent > 100 || cfg_.handoff_local_cohort_max > 16)
+        throw std::invalid_argument("Handoff read percent must be 0..100 and cohort cap 0..16");
+    if (cfg_.handoff_read_percent &&
+        (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() || !cfg_.critical_section_ops))
+        throw std::invalid_argument("protected reads require fixed-deadline Handoff and critical-section-ops=1");
+    if (cfg_.handoff_local_cohort_max && !cfg_.handoff_read_percent)
+        throw std::invalid_argument("Handoff local cohorts require a nonzero read percentage");
     if (!cfg_.lock_count || cfg_.lock_count > kMaxBenchmarkLocks)
         throw std::invalid_argument("locks must be 1..10000");
+    if (cfg_.handoff_local_cohort_max)
+        local_cohorts_.resize(cfg_.lock_count);
     if (cfg_.critical_section_ops == 0) empty_sections_.reserve(ops_.size());
     pickers_.reserve(cfg_.workers);
     for (size_t worker = 0; worker < cfg_.workers; ++worker) {
@@ -108,8 +118,12 @@ void ClientEngine::submit(size_t slot) {
     if (op.phase != Phase::Idle || op.read_pending)
         throw std::logic_error("slot not idle or READ still in flight");
     ++op.generation;
-    op.request = make_request_id(cfg_.self, next_sequence_++);
-    if (!op.retry_lock) op.lock = pickers_.at(slot / cfg_.outstanding).next();
+    op.request = 0;
+    if (!op.retry_lock) {
+        op.lock = pickers_.at(slot / cfg_.outstanding).next();
+        op.read_only = cfg_.handoff_read_percent &&
+            std::uniform_int_distribution<unsigned>(0, 99)(read_mix_) < cfg_.handoff_read_percent;
+    }
     op.retry_lock = false;
     op.begun = Clock::now();
     op.skipped = false;
@@ -118,6 +132,16 @@ void ClientEngine::submit(size_t slot) {
     op.ordered = false; op.started = false;
     op.predecessor = 0; op.successor = 0;
     op.position = 0; op.successor_position = 0; op.log_slot = 0;
+    if (!local_cohorts_.empty()) {
+        enqueue_local(slot);
+        try_start_local_owner(slot);
+    } else {
+        submit_remote(slot);
+    }
+}
+void ClientEngine::submit_remote(size_t slot) {
+    auto& op = ops_.at(slot);
+    op.request = make_request_id(cfg_.self, next_sequence_++);
     requests_.emplace(op.request, slot);
     if (cfg_.backend == Backend::Cas) {
         post_cas(slot);
@@ -144,11 +168,16 @@ void ClientEngine::begin_critical_section(size_t slot) {
         empty_sections_.push_back(slot);
         return;
     }
+    const auto offset = rdma::kDataOffset + op.lock * sizeof(uint64_t);
+    if (op.read_only) {
+        op.phase = Phase::Reading;
+        net_.read_word(cfg_.replicas.back(), op.data_value, offset, track(slot, Purpose::DataRead));
+        return;
+    }
     op.phase = Phase::Writing;
     *op.data_value = op.request;
     net_.write(cfg_.deadline.enabled() ? cfg_.replicas.back() : cfg_.replicas.front(), op.data_value, sizeof(uint64_t),
-               rdma::kDataOffset + op.lock * sizeof(uint64_t),
-               track(slot, Purpose::DataWrite));
+               offset, track(slot, Purpose::DataWrite));
 }
 void ClientEngine::finish_empty_sections() {
     // Run before handling the next network event or submitting more work.
@@ -165,14 +194,17 @@ void ClientEngine::finish_empty_sections() {
     empty_sections_.clear();
 }
 void ClientEngine::release(size_t slot) {
-    auto& op = ops_[slot];
-    if (op.phase != Phase::Writing && op.phase != Phase::EmptyCriticalSection)
+    const auto phase = ops_.at(slot).phase;
+    if (phase != Phase::Writing && phase != Phase::Reading && phase != Phase::EmptyCriticalSection)
         throw std::runtime_error("release before critical section completion");
+    if (!local_cohorts_.empty()) {
+        slot = cohort_owner_to_release(slot);
+        if (slot == kNoSlot) return;
+    }
+    auto& op = ops_[slot];
     op.phase = Phase::WaitRelease;
     if (cfg_.backend == Backend::Handoff) {
-        // The protected WRITE has completed, or no data work was issued.
-        // Publish before
-        // either the leader marker or HANDOFF, even if marker posting stalls.
+        // Publish the peer-read proof before either the leader marker or HANDOFF.
         if (cfg_.handoff_peer_read) {
             auto* word = static_cast<uint64_t*>(net_.at(
                 peer_completion_offset(op.request), sizeof(uint64_t)));
@@ -201,6 +233,10 @@ void ClientEngine::complete(size_t slot) {
     if (!op.skipped && op.begun >= measurement_begin_ && now <= measurement_end_) {
         latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
         ++completed_;
+        if (op.read_only) {
+            ++protected_reads_;
+            if (!op.request) ++borrowed_reads_;
+        }
         if (!trace_buckets_.empty()) {
             const size_t bucket = nanos(now - measurement_begin_) / kTraceBucketNs;
             ++trace_buckets_[std::min(bucket, trace_buckets_.size() - 1)];
@@ -214,7 +250,7 @@ void ClientEngine::complete(size_t slot) {
             last_old_completion_ = now;
         }
     }
-    requests_.erase(op.request);
+    if (op.request) requests_.erase(op.request);
     op.phase = Phase::Idle;
 }
 
@@ -247,6 +283,7 @@ void ClientEngine::publish_retirement(size_t slot) {
     if (!op.ordered || op.phase != Phase::WaitRelease)
         throw std::runtime_error("release before ordered, quiesced ownership");
     if (cfg_.deadline.enabled()) {
+        if (!local_cohorts_.empty()) clear_local_owner(slot);
         const Retired record{op.lock, op.position, op.successor, op.successor_position};
         const auto request = op.request;
         if (op.skipped) {
@@ -635,6 +672,12 @@ void ClientEngine::handle(const rdma::Completion& c) {
             throw std::runtime_error("invalid data WRITE completion");
         release(wait.slot);
         break;
+    case Purpose::DataRead:
+        if (c.kind != rdma::CompletionKind::Read || c.peer != cfg_.replicas.back() ||
+            op.phase != Phase::Reading)
+            throw std::runtime_error("invalid protected READ completion");
+        release(wait.slot);
+        break;
     case Purpose::ReleaseCas:
         if (c.kind != rdma::CompletionKind::CompareSwap ||
             op.phase != Phase::WaitCasRelease || *op.cas_result != 1)
@@ -688,7 +731,9 @@ void ClientEngine::run() {
                     abandon_waiter(i);
             post_replica_markers();
         }
-        if (now < measurement_end_ && (!cfg_.deadline.enabled() || !net_.peer_failed(leader()))) {
+        const bool measuring = now < measurement_end_;
+        if ((measuring || local_waiting_) &&
+            (!cfg_.deadline.enabled() || !net_.peer_failed(leader()))) {
             for (size_t i = 0; i < ops_.size(); ++i) {
                 if (cfg_.deadline.enabled() && marker_backpressure()) {
                     ++marker_stalls_;
@@ -696,7 +741,8 @@ void ClientEngine::run() {
                 }
                 if ((cfg_.handoff_gc || cfg_.batch_release_acks) &&
                     retired_.size() + requests_.size() >= kGcRetainedLimit) break;
-                if (ops_[i].phase == Phase::Idle && !ops_[i].read_pending) submit(i);
+                if (ops_[i].phase == Phase::LocalWait) try_start_local_owner(i);
+                else if (measuring && ops_[i].phase == Phase::Idle && !ops_[i].read_pending) submit(i);
             }
         }
         net_.poll_into(completions);
@@ -704,7 +750,7 @@ void ClientEngine::run() {
             handle(event);
             if (!empty_sections_.empty()) finish_empty_sections();
         }
-        if (now >= measurement_end_ && requests_.empty() &&
+        if (!measuring && requests_.empty() && !local_waiting_ &&
             markers_drained() && deferred_marker_slots_.empty() &&
             retired_.empty() && awaited_.empty() && read_receipts_.empty() &&
             empty_sections_.empty() &&
@@ -731,6 +777,10 @@ void ClientEngine::print_result() {
               << ",\"backend\":\"" << name << "\""
               << ",\"locks\":" << cfg_.lock_count
               << ",\"critical_section_ops\":" << cfg_.critical_section_ops
+              << ",\"handoff_read_percent\":" << cfg_.handoff_read_percent
+              << ",\"handoff_local_cohort_max\":" << cfg_.handoff_local_cohort_max
+              << ",\"protected_reads\":" << protected_reads_
+              << ",\"borrowed_reads\":" << borrowed_reads_
               << ",\"handoff_gc\":" << (cfg_.handoff_gc ? 1 : 0)
               << ",\"batch_release_acks\":" << (cfg_.batch_release_acks ? 1 : 0)
               << ",\"gc_next_reclaimed\":" << gc_next_reclaimed_

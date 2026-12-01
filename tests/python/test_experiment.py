@@ -23,6 +23,21 @@ class TestExperiment(unittest.TestCase):
         self.assertEqual(command[0], "./build/lock_rdma_smoke")
         self.assertFalse(any(arg.startswith("--handoff-") for arg in command))
 
+    def test_reader_cohort_launch_and_validation(self):
+        suite = json.loads((ROOT / "experiments/suites/fixed-handoff-reader-cohort.json").read_text())
+        validate_fixed_handoff(self.topo, suite)
+        case = next(cases(suite))
+        client = process_command(self.topo, self.topo.by_id(4), suite, case)
+        replica = process_command(self.topo, self.topo.by_id(1), suite, case)
+        for flag in ("--handoff-read-percent=90", "--handoff-local-cohort-max=4"):
+            self.assertIn(flag, client)
+            self.assertNotIn(flag, replica)
+        for overrides in ({"handoff_read_percent": 101}, {"handoff_local_cohort_max": True},
+                          {"fixed_handoff": None}, {"critical_section_ops": 0},
+                          {"handoff_read_percent": 0}, {"handoff_local_cohort_max": 17}):
+            with self.assertRaises(ValueError):
+                validate_fixed_handoff(self.topo, dict(suite, **overrides))
+
     def test_exclusive_tuning_reaches_the_correct_binary(self):
         suite = dict(self.suite, backends=["declock", "shiftlock"], critical_section_ops=0,
                      outstanding=[1], latency_sample_capacity=2000000,

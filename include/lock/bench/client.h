@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <random>
 #include <unordered_map>
 #include <vector>
 namespace lock {
@@ -17,7 +18,7 @@ struct ClientConfig {
     NodeId self = 0;
     std::vector<NodeId> replicas;
     size_t lock_count = 1000;
-    size_t critical_section_ops = 1; // 0: empty; 1: one completed 8-byte WRITE
+    size_t critical_section_ops = 1; // 0: empty; 1: one completed 8-byte operation
     size_t outstanding = 1;
     size_t workers = 1;
     size_t mu_lanes = 1;
@@ -35,6 +36,8 @@ struct ClientConfig {
     size_t marker_batch = 1;
     bool leader_only_markers = false;
     bool recovery_trace = false;
+    uint64_t handoff_read_percent = 0;
+    uint64_t handoff_local_cohort_max = 0;
 };
 class ClientEngine {
 public:
@@ -44,8 +47,12 @@ private:
     // Hardware-free event-order regression tests drive the real client state machine.
     friend struct ClientEngineTestAccess;
     using Clock = std::chrono::steady_clock;
-    enum class Phase { Idle, WaitGrant, WaitOrder, WaitCas, Writing, EmptyCriticalSection, WaitRelease, WaitCasRelease };
-    enum class Purpose { AcquireCas, DataWrite, ReleaseCas, ReleaseWrite, PredecessorRead };
+    enum class Phase {
+        Idle, LocalWait, WaitGrant, WaitOrder, WaitCas, Reading, Writing,
+        EmptyCriticalSection, HoldingCohort, WaitRelease, WaitCasRelease
+    };
+    enum class Purpose { AcquireCas, DataRead, DataWrite, ReleaseCas, ReleaseWrite, PredecessorRead };
+    static constexpr size_t kNoSlot = static_cast<size_t>(-1);
     struct Operation {
         Phase phase = Phase::Idle;
         RequestId request = 0;
@@ -57,6 +64,8 @@ private:
         bool leader_retired = false;
         bool ordered = false;
         bool started = false;
+        bool read_only = false;
+        size_t next_local = kNoSlot;
         RequestId predecessor = 0;
         RequestId successor = 0;
         uint64_t position = 0;
@@ -83,6 +92,13 @@ private:
         RequestId successor = 0;
         uint64_t successor_position = 0;
     };
+    struct LocalCohort {
+        size_t owner = kNoSlot;
+        size_t reader = kNoSlot;
+        size_t head = kNoSlot;
+        size_t tail = kNoSlot;
+        size_t borrowed = 0;
+    };
     // Transport work IDs have 48 payload bits. Reserve bit 47 for the
     // FIFO of signaled inline retirement WRITEs on the leader's base QP.
     static constexpr WorkId kMarkerTokenBase = 1ULL << 47;
@@ -90,6 +106,11 @@ private:
     ClientConfig cfg_;
     std::vector<LockPicker> pickers_;
     std::vector<Operation> ops_;
+    std::minstd_rand read_mix_;
+    std::vector<LocalCohort> local_cohorts_;
+    size_t local_waiting_ = 0;
+    size_t protected_reads_ = 0;
+    size_t borrowed_reads_ = 0;
     // Empty sections complete synchronously in the event loop, after the
     // current receive/CQE handler returns. Local handoffs can append more
     // ready slots; the iterative drain prevents recursive release chains.
@@ -163,6 +184,13 @@ private:
     LatencySamples latency_samples_;
     WorkId track(size_t slot, Purpose purpose);
     void submit(size_t slot);
+    void submit_remote(size_t slot);
+    void enqueue_local(size_t slot);
+    size_t pop_local(LocalCohort& cohort);
+    void try_start_local_owner(size_t slot);
+    void clear_local_owner(size_t slot);
+    bool try_borrow(size_t owner_slot, LocalCohort& cohort);
+    size_t cohort_owner_to_release(size_t slot);
     void post_cas(size_t slot);
     void begin_critical_section(size_t slot);
     void finish_empty_sections();

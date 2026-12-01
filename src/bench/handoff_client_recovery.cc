@@ -81,6 +81,7 @@ void ClientEngine::send_to_leader(const Message& message, size_t lane) {
 
 void ClientEngine::abandon_waiter(size_t slot) {
     auto& op = ops_.at(slot);
+    if (!local_cohorts_.empty()) clear_local_owner(slot);
     early_next_.erase(op.request);
     early_start_.erase(op.request);
     early_handoff_.erase(op.request);

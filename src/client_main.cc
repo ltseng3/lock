@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
         if (cfg.handoff_peer_read && cfg.backend != lock::Backend::Handoff)
             throw std::invalid_argument("peer READ is only supported by handoff");
         cfg.deadline = lock::handoff_deadline_options(opt);
+        cfg.handoff_read_percent = opt.number("handoff-read-percent", 0);
+        cfg.handoff_local_cohort_max = opt.number("handoff-local-cohort-max", 0);
         const auto batch_acks = opt.number("handoff-batch-release-acks", 0);
         if (batch_acks > 1 || (batch_acks && !cfg.deadline.enabled()))
             throw std::invalid_argument("handoff-batch-release-acks requires fixed Handoff and 0 or 1");

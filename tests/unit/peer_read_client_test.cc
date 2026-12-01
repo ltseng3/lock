@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 // A deterministic fake transport. Drive the production ClientEngine with
@@ -22,6 +23,7 @@ struct Posted {
     uint64_t inline_value = 0;
 };
 std::vector<Posted> posted;
+NodeId failed_peer = 0;
 }
 namespace lock::rdma {
 struct Transport::Impl {
@@ -44,7 +46,7 @@ void* Transport::allocate(size_t length, size_t alignment) {
     impl_->next += length;
     return ptr;
 }
-bool Transport::peer_failed(NodeId) const { return false; }
+bool Transport::peer_failed(NodeId peer) const { return failed_peer && peer == failed_peer; }
 size_t Transport::memory_bytes() const { return impl_->cfg.memory_bytes; }
 size_t Transport::remote_memory_bytes(NodeId) const { return memory_bytes(); }
 void Transport::send(NodeId peer, const Message& m, WorkId id, bool, size_t) {
@@ -68,8 +70,8 @@ void Transport::write_inline_word_batch(NodeId peer, std::span<const InlineWordW
                           nullptr, {}, word.offset, word.value});
     }
 }
-void Transport::read_word(NodeId peer, uint64_t* result, size_t, WorkId id) {
-    posted.push_back({CompletionKind::Read, peer, id, result, {}});
+void Transport::read_word(NodeId peer, uint64_t* result, size_t offset, WorkId id) {
+    posted.push_back({CompletionKind::Read, peer, id, result, {}, offset});
 }
 void Transport::compare_swap(NodeId peer, uint64_t* result, size_t offset,
                              uint64_t, uint64_t, WorkId id) {
@@ -609,6 +611,199 @@ struct ClientEngineTestAccess {
         require(e.ops_[0].leader_retired);
     }
 
+    static ClientConfig reader_cohort_config(uint64_t cap) {
+        ClientConfig cfg;
+        cfg.self = 5;
+        cfg.replicas = {1, 2, 3};
+        cfg.backend = Backend::Handoff;
+        cfg.lock_count = 1;
+        cfg.outstanding = 4;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
+        cfg.handoff_read_percent = 100;
+        cfg.handoff_local_cohort_max = cap;
+        return cfg;
+    }
+
+    static void start_read_measurement(ClientEngine& engine) {
+        engine.latency_samples_.prepare(8);
+        engine.measurement_begin_ = ClientEngine::Clock::now();
+        engine.measurement_end_ = engine.measurement_begin_ + std::chrono::seconds(10);
+        posted.clear();
+    }
+
+    static Message reader_order(const ClientEngine& engine, size_t slot, uint64_t log_slot = 4) {
+        auto order = message(Kind::Order, engine.leader(), 0, engine.ops_[slot].request);
+        order.value = log_slot;
+        return order;
+    }
+
+    static void test_reader_cohort_drains_before_handoff() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientEngine engine(net, reader_cohort_config(4));
+        start_read_measurement(engine);
+        // Force a WRITE representative while the queued arrivals use the read workload.
+        engine.ops_[0].retry_lock = true;
+        engine.submit(0);
+        engine.submit(1);
+        engine.submit(2);
+        const auto owner = engine.ops_[0].request;
+        require(posted.size() == 1 && engine.requests_.size() == 1 && engine.local_waiting_ == 2);
+        auto order = reader_order(engine, 0);
+        order.other = make_request_id(4, 1);
+        engine.handle(receive(order));
+        require(posted.size() == 1); // A contended ORDER grants no authority.
+        auto handoff = message(Kind::Handoff, 4, 0, owner);
+        handoff.other = order.other;
+        engine.handle(receive(handoff));
+        engine.handle(done(last(rdma::CompletionKind::Write)));
+        const auto read = last(rdma::CompletionKind::Read);
+        require(read.peer == 3 && read.offset == rdma::kDataOffset &&
+                read.result == engine.ops_[1].data_value);
+        require(engine.ops_[0].phase == ClientEngine::Phase::HoldingCohort);
+        require(!engine.ops_[1].request && engine.local_waiting_ == 1);
+        engine.post_replica_markers();
+        require(posted.size() == 3 && engine.replica_markers_[0].pending.empty());
+
+        auto next = message(Kind::Next, 1, 0, owner);
+        next.other = make_request_id(6, 1);
+        next.value = 1;
+        engine.handle(receive(next));
+        require(posted.size() == 3);
+        engine.handle(done(read));
+        const auto sent = posted.back();
+        require(message_kind(sent.message) == Kind::Handoff && sent.peer == 6 &&
+                sent.message.other == owner);
+        require(engine.replica_markers_[0].pending.size() == 1 &&
+                engine.replica_markers_[0].pending.front() == std::pair<uint64_t, RequestId>{4, owner});
+        require(engine.protected_reads_ == 1 && engine.borrowed_reads_ == 1 && engine.completed_ == 2);
+        require(engine.local_waiting_ == 1 && engine.requests_.empty());
+        engine.try_start_local_owner(2);
+        require(message_kind(posted.back().message) == Kind::Acquire &&
+                posted.back().message.request != owner);
+    }
+
+    static void test_reader_cohort_cap_and_writer_fifo() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        for (const auto cap : {0, 1, 2, 3}) {
+            ClientEngine engine(net, reader_cohort_config(cap));
+            start_read_measurement(engine);
+            for (size_t slot = 0; slot < 3; ++slot) engine.submit(slot);
+            require(posted.size() == (cap == 0 ? 3 : 1));
+            engine.handle(receive(reader_order(engine, 0)));
+            const auto count = std::max(1, cap);
+            for (int i = 0; i < count; ++i) {
+                const auto read = posted.back();
+                require(read.kind == rdma::CompletionKind::Read && read.result == engine.ops_[i].data_value);
+                require(engine.replica_markers_[0].pending.empty());
+                engine.handle(done(read));
+            }
+            require(engine.borrowed_reads_ == static_cast<size_t>(count - 1));
+            require(engine.replica_markers_[0].pending.size() == 1);
+            require(engine.local_waiting_ == static_cast<size_t>(cap == 0 ? 0 : 3 - count));
+        }
+
+        ClientEngine engine(net, reader_cohort_config(4));
+        start_read_measurement(engine);
+        engine.submit(0);
+        engine.ops_[1].retry_lock = true; // FIFO head is a WRITE and must acquire remotely.
+        engine.submit(1);
+        engine.submit(2);
+        engine.handle(receive(reader_order(engine, 0)));
+        engine.handle(done(posted.back()));
+        require(engine.borrowed_reads_ == 0 && engine.local_waiting_ == 2);
+        engine.try_start_local_owner(2);
+        require(engine.requests_.empty());
+        engine.try_start_local_owner(1);
+        require(engine.requests_.size() == 1);
+        engine.handle(receive(reader_order(engine, 1, 5)));
+        require(posted.back().kind == rdma::CompletionKind::Write);
+        engine.handle(done(posted.back()));
+        require(posted.back().kind == rdma::CompletionKind::Read &&
+                posted.back().result == engine.ops_[2].data_value);
+        engine.handle(done(posted.back()));
+        require(engine.borrowed_reads_ == 1 && engine.local_waiting_ == 0 && engine.requests_.empty());
+    }
+
+    static void test_reader_cohort_admission_closes() {
+        enum class Closure { Deadline, Ack, BatchedAck, LeaderFailure, Next };
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        // Each case changes the owner after a protected READ has been posted.
+        for (const auto reason : {Closure::Deadline, Closure::Ack, Closure::BatchedAck,
+                                  Closure::LeaderFailure, Closure::Next}) {
+            auto cfg = reader_cohort_config(4);
+            cfg.batch_release_acks = reason == Closure::BatchedAck;
+            ClientEngine engine(net, cfg);
+            start_read_measurement(engine);
+            engine.submit(0);
+            engine.submit(1);
+            engine.handle(receive(reader_order(engine, 0)));
+            auto read = posted.back();
+            const auto owner = engine.ops_[0].request;
+            if (reason == Closure::Deadline) {
+                engine.ops_[0].deadline_ns = 1; // Model insufficient time left for a new READ.
+            } else if (reason == Closure::Ack) {
+                auto ack = message(Kind::ReleaseAck, 1, 0, owner);
+                engine.handle(receive(ack));
+            } else if (reason == Closure::BatchedAck) {
+                const std::array ids{owner};
+                engine.handle(receive(retirement_gc_message(1, 0, ids)));
+            } else if (reason == Closure::LeaderFailure) {
+                failed_peer = 1;
+                engine.handle({rdma::CompletionKind::PeerFailed, 1});
+            } else {
+                auto next = message(Kind::Next, 1, 0, owner);
+                next.other = make_request_id(6, 1);
+                next.value = 1;
+                engine.handle(receive(next));
+            }
+            engine.handle(done(read));
+            require(engine.borrowed_reads_ == 0 && engine.local_waiting_ == 1 &&
+                    engine.ops_[0].phase == ClientEngine::Phase::Idle);
+            if (reason == Closure::LeaderFailure) {
+                engine.try_start_local_owner(1);
+                require(engine.requests_.empty());
+                failed_peer = 0;
+            }
+        }
+    }
+
+    static void test_reader_cohort_takeover_preserves_local_waiters() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        for (bool started : {false, true}) {
+            ClientEngine engine(net, reader_cohort_config(4));
+            start_read_measurement(engine);
+            for (size_t slot = 0; slot < 3; ++slot) engine.submit(slot);
+            if (started) {
+                engine.handle(receive(reader_order(engine, 0)));
+                engine.handle(done(posted.back()));
+                require(engine.local_waiting_ == 1 && engine.awaited_.size() == 1);
+            }
+            const auto old_id = engine.ops_[0].request;
+            const auto pending = posted.back();
+            auto ready = message(Kind::RecoveryReady, 2);
+            ready.position = 5;
+            engine.handle(receive(ready));
+            if (started) {
+                // The old effects have resolved at the barrier. Consume the late CQE,
+                // then retire the owner without starting the next queued reader.
+                engine.handle(done(pending));
+                require(engine.borrowed_reads_ == 1 && engine.local_waiting_ == 1 &&
+                        posted.size() == 3 && engine.completed_after_promotion_ == 0);
+            } else {
+                require(engine.local_waiting_ == 2 && engine.ops_[0].retry_lock);
+            }
+            require(engine.requests_.empty());
+            engine.try_start_local_owner(started ? 2 : 1);
+            const auto fresh = posted.back();
+            require(fresh.peer == 2 && message_kind(fresh.message) == Kind::Acquire &&
+                    fresh.message.request != old_id);
+        }
+    }
+
     static void run() {
         test_cas_shard_local_address();
         test_empty_sections();
@@ -620,6 +815,10 @@ struct ClientEngineTestAccess {
         test_stalled_follower_markers_do_not_block_leader();
         test_leader_only_markers_follow_promotion();
         test_fixed_batched_release_acks();
+        test_reader_cohort_drains_before_handoff();
+        test_reader_cohort_cap_and_writer_fifo();
+        test_reader_cohort_admission_closes();
+        test_reader_cohort_takeover_preserves_local_waiters();
         test_inline_marker_backpressure();
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);

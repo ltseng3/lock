@@ -238,8 +238,8 @@ Fixed-deadline Handoff uses four lanes, leader-only release markers, frontier
 coalescing, and batched release ACKs. Its three replicas run on the allocated
 server nodes. DecLock and ShiftLock also use all three replica hosts by
 default. Lock ID `k` lives on replica index `k % 3` at local index `k / 3`
-(integer division). Each client uses one RC QP per memory node, and all
-operations for a lock go to its home. The first replica coordinates startup
+(integer division). Each client uses one RC QP per memory node. All one-sided
+operations on a lock table go to the lock's home. The first replica coordinates startup
 and shutdown. Its peers host their shards until all clients have drained.
 
 DecLock uses the exclusive CQL path with a ring sized for the trial's

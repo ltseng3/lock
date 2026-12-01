@@ -10,7 +10,7 @@ from cluster import Remote, Topology
 from unittest import mock
 import tempfile
 from run import cases, follower_progress, process_command, validate_fixed_handoff, wait_for
-from handoff_bottlenecks import exclusive_quick_suites, recovery_suites
+from handoff_bottlenecks import recovery_suites
 
 class TestExperiment(unittest.TestCase):
     def setUp(self):
@@ -47,13 +47,6 @@ class TestExperiment(unittest.TestCase):
             next(cases(dict(suite, memory_shards=4)))
         with self.assertRaisesRegex(ValueError, "read_atomic_depth"):
             next(cases(dict(suite, read_atomic_depth=17)))
-
-    def test_exclusive_campaign_labels_the_number_of_memory_nodes(self):
-        for count in (1, 3):
-            suites = dict(exclusive_quick_suites(1, 5, count))
-            self.assertEqual(suites[f"declock-cql-{count}mn-uniform"]["memory_shards"], count)
-            self.assertEqual(suites[f"shiftlock-rc-cas-{count}mn-zipf_0.99"]["memory_shards"], count)
-            self.assertNotIn("memory_shards", suites["fixed-handoff-uniform"])
 
     def test_remote_timeout_reports_stage_and_command_output(self):
         node = self.topo.by_id(1)

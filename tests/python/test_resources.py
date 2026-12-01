@@ -35,30 +35,38 @@ def resource_record():
 
 
 class TestResourcePolling(unittest.TestCase):
-    def test_exclusive_comparison_matches_loads_and_only_launches_one_server(self):
+    def test_exclusive_comparison_matches_loads_and_launches_selected_shards(self):
         topo = Topology.load(ROOT / "experiments/topologies/apt8.json")
-        variants = dict(exclusive_quick_suites(1, len(topo.clients)))
-        self.assertEqual(sum(len(list(cases(s))) for s in variants.values()), 18)
-        for name, suite in variants.items():
-            expected = [20, 80, 320, 640] if name.endswith("-uniform") else [20, 80]
-            self.assertEqual([4 * len(topo.clients) * n for n in suite["outstanding"]], expected)
-        suite = dict(variants["declock-cql-uniform"], name="declock-cql-uniform")
-        case = next(cases(suite))
         remote = Remote(topo.ssh_user, dry_run=True)
-        with tempfile.TemporaryDirectory() as directory, patch("run.start_node") as launch:
-            result = run_case(remote, topo, suite, case, "/tmp/lock-test", Path(directory))
-        self.assertEqual(result["nodes"], [1, 4, 5, 6, 7, 8])
-        self.assertEqual(result["memory_node"], 1)
-        self.assertEqual(launch.call_count, 6)
-        command = launch.call_args.args[4]
-        self.assertEqual(command[0], "./build/lock_exclusive_bench")
-        self.assertIn("--workers=4", command)
-        self.assertIn("--outstanding=1", command)
-        self.assertIn("--warmup-seconds=1", command)
-        self.assertIn("--seconds=4", command)
-        self.assertNotIn("2@10.10.1.2", next(x for x in command if x.startswith("--peers=")))
-        with self.assertRaisesRegex(ValueError, "empty critical section"):
-            next(cases(dict(suite, critical_section_ops=1)))
+        for count in (3, 1):
+            with self.subTest(memory_shards=count):
+                variants = dict(exclusive_quick_suites(1, len(topo.clients), count))
+                self.assertEqual(sum(len(list(cases(s))) for s in variants.values()), 18)
+                for name, suite in variants.items():
+                    expected = [20, 80, 320, 640] if name.endswith("-uniform") else [20, 80]
+                    self.assertEqual([4 * len(topo.clients) * n for n in suite["outstanding"]], expected)
+                self.assertNotIn("memory_shards", variants["fixed-handoff-uniform"])
+                suite = dict(variants[f"declock-cql-{count}mn-uniform"], name="declock")
+                case = next(cases(suite))
+                with tempfile.TemporaryDirectory() as directory, patch("run.start_node") as launch:
+                    result = run_case(remote, topo, suite, case, "/tmp/lock-test", Path(directory))
+                selected = topo.replicas[:count]
+                self.assertEqual(result["nodes"], [*selected, *topo.clients])
+                self.assertEqual(result["memory_nodes"], list(selected))
+                self.assertEqual(launch.call_count, count + len(topo.clients))
+                for call in launch.call_args_list:
+                    node, command = call.args[1], call.args[4]
+                    self.assertIn(node.id, result["nodes"])
+                    self.assertEqual(command[0], "./build/lock_exclusive_bench")
+                    self.assertIn("--memory-nodes=" + ",".join(map(str, selected)), command)
+                    self.assertIn("--workers=4", command)
+                    self.assertIn("--outstanding=1", command)
+                    self.assertIn("--warmup-seconds=1", command)
+                    self.assertIn("--seconds=4", command)
+                    peers = next(x for x in command if x.startswith("--peers="))
+                    self.assertEqual("2@10.10.1.2" in peers, count == 3)
+                with self.assertRaisesRegex(ValueError, "empty critical section"):
+                    next(cases(dict(suite, critical_section_ops=1)))
 
     def test_resource_modes_pair_seed_and_rotate(self):
         [(name, suite)] = resource_suites(3, 1000, None, quick=True)

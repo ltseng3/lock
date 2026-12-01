@@ -460,6 +460,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     nodes=[n.id for n in topo.nodes])
     if exclusive:
         manifest["memory_nodes"] = list(memory_nodes)
+        if len(memory_nodes) == 1:
+            manifest["memory_node"] = memory_nodes[0]
     if remote.dry_run:
         for node in topo.nodes:
             if case.get("resource_mode") == "poll":

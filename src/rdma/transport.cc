@@ -184,6 +184,10 @@ struct Transport::Impl {
             throw std::invalid_argument("communication batch must be 1..64");
         if (cfg.receive_depth < 2 || cfg.receive_depth > 1024)
             throw std::invalid_argument("receive depth must be 2..1024");
+        if (!cfg.read_atomic_depth || (cfg.read_atomic_depth > 1 &&
+            std::none_of(cfg.peers.begin(), cfg.peers.end(),
+                         [&](const Peer& peer) { return peer.id == cfg.atomic_memory_node; })))
+            throw std::invalid_argument("invalid read/atomic depth or memory node");
         int count = 0;
         ibv_device** devices = ibv_get_device_list(&count);
         if (!devices) throw std::runtime_error("ibv_get_device_list failed");
@@ -201,6 +205,18 @@ struct Transport::Impl {
         }
         ibv_free_device_list(devices);
         if (!ctx) throw std::runtime_error("no active InfiniBand port found");
+        if (cfg.read_atomic_depth > 1) {
+            ibv_device_attr attr{};
+            const int error = ibv_query_device(ctx, &attr);
+            if (error || cfg.read_atomic_depth > attr.max_qp_init_rd_atom ||
+                cfg.read_atomic_depth > attr.max_qp_rd_atom) {
+                ibv_close_device(ctx);
+                throw std::runtime_error("requested read/atomic depth " +
+                    std::to_string(cfg.read_atomic_depth) + " unavailable on this NIC"
+                    " (initiator limit " + std::to_string(attr.max_qp_init_rd_atom) +
+                    ", responder limit " + std::to_string(attr.max_qp_rd_atom) + ")");
+            }
+        }
         pd = ibv_alloc_pd(ctx);
         check(pd != nullptr, "ibv_alloc_pd");
         cq = ibv_create_cq(ctx, 8192, nullptr, nullptr, 0);
@@ -387,13 +403,14 @@ struct Transport::Impl {
     void post_recv(NodeId peer, uint32_t slot, size_t lane = 0) {
         post_recv_batch(peer, std::span<const uint32_t>(&slot, 1), lane);
     }
-    void connect_qp(ibv_qp* qp, uint32_t local_psn, const Bootstrap& b) {
+    void connect_qp(ibv_qp* qp, uint32_t local_psn, const Bootstrap& b,
+                    uint8_t depth) {
         ibv_qp_attr rtr{};
         rtr.qp_state = IBV_QPS_RTR;
         rtr.path_mtu = IBV_MTU_1024;
         rtr.dest_qp_num = b.qpn;
         rtr.rq_psn = b.psn;
-        rtr.max_dest_rd_atomic = 1;
+        rtr.max_dest_rd_atomic = depth;
         rtr.min_rnr_timer = 12;
         rtr.ah_attr.is_global = 0;
         rtr.ah_attr.dlid = static_cast<uint16_t>(b.lid);
@@ -406,7 +423,7 @@ struct Transport::Impl {
         ibv_qp_attr rts{};
         rts.qp_state = IBV_QPS_RTS;
         rts.timeout = 14; rts.retry_cnt = 7; rts.rnr_retry = cfg.recover_disconnects ? 6 : 7;
-        rts.sq_psn = local_psn; rts.max_rd_atomic = 1;
+        rts.sq_psn = local_psn; rts.max_rd_atomic = depth;
         check(!ibv_modify_qp(qp, &rts, IBV_QP_STATE | IBV_QP_TIMEOUT |
               IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
               IBV_QP_MAX_QP_RD_ATOMIC), "modify QP RTS");
@@ -414,8 +431,12 @@ struct Transport::Impl {
     void handshake(int fd, NodeId expected) {
         auto& c = conn(expected);
         const size_t lanes = c.extra_qps.size() + 1;
+        const uint8_t depth = cfg.self == cfg.atomic_memory_node || expected == cfg.atomic_memory_node
+                              ? cfg.read_atomic_depth : 1;
+        // Zero in the high byte encodes depth one, preserving the existing bootstrap.
         const auto features = static_cast<uint32_t>(lanes) |
-                              (cfg.recover_disconnects ? 1u << 16 : 0);
+                              (cfg.recover_disconnects ? 1u << 16 : 0) |
+                              (static_cast<uint32_t>(depth - 1) << 24);
         Bootstrap mine{kMagic, kWireVersion, cfg.self, c.qp->qp_num,
                        c.psn, mr->rkey, lid, features,
                        reinterpret_cast<uint64_t>(mem), cfg.memory_bytes};
@@ -425,9 +446,9 @@ struct Transport::Impl {
         if (theirs.magic != kMagic || theirs.version != kWireVersion ||
             theirs.node != expected || theirs.bytes < kScratchOffset + 4096 ||
             theirs.lid == 0 || theirs.reserved != features)
-            throw std::runtime_error("RDMA peer lane/bootstrap mismatch");
+            throw std::runtime_error("RDMA peer lane, depth, or bootstrap mismatch");
         c.remote = theirs;
-        connect_qp(c.qp, c.psn, theirs);
+        connect_qp(c.qp, c.psn, theirs, depth);
         for (size_t i = 0; i < c.extra_qps.size(); ++i) {
             const LaneBootstrap local{c.extra_qps[i].qp->qp_num,
                                       c.extra_qps[i].psn};
@@ -440,7 +461,7 @@ struct Transport::Impl {
             lane_bootstrap.qpn = remote.qpn;
             lane_bootstrap.psn = remote.psn;
             connect_qp(c.extra_qps[i].qp, c.extra_qps[i].psn,
-                       lane_bootstrap);
+                       lane_bootstrap, depth);
         }
     }
     bool is_local(const void* p, size_t bytes) const {

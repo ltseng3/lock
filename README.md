@@ -254,6 +254,43 @@ use 10 ms bins aligned approximately across hosts. Promotion gaps use each
 client's monotonic clock. To regenerate plots, pass the trial directories
 that contain `suite.json` to `experiments/plot_recovery.py`:
 
+#### Tuning the exclusive baselines
+
+| Suite key | Default | A/B settings |
+| --- | --- | --- |
+| `cql_prefetch` | `"successor"` | `"ring"` restores the full-ring release read. |
+| `shift_retry_base_ns` | `1000` | `0` restores immediate CAS retries. Try `500`, `1000`, and `2000`. |
+| `read_atomic_depth` | `1` | Try `4` and `8` with the same settings on the memory node and every client. |
+
+Set these keys in the JSON passed to `experiments/run.py --suite`. The
+standalone `lock_exclusive_bench` accepts the corresponding flags
+`--cql-prefetch`, `--shift-retry-base-ns`, and `--read-atomic-depth`.
+Depth changes apply to memory-node links. The process checks the NIC's
+per-QP initiator and responder limits and fails at setup if the requested
+setting is unsupported or the peers disagree.
+
+- **DecLock** records its ticket on every acquire. An exclusive holder
+  therefore knows the successor's slot before it releases. The client posts
+  the dequeue FAA and one 8-byte speculative READ together, with one CQE.
+  When the FAA returns an empty queue after dequeue, the client ignores the
+  read. Otherwise it checks the ticket and refetches the slot if publication
+  raced with the read. The ring still holds the maximum configured queue.
+- **ShiftLock** issues the first CAS immediately. After a failed enqueue
+  CAS, it schedules its retry with the tail returned by that CAS and a
+  random delay between half and all of the backoff window. The window
+  doubles on successive failures and caps at 16 times the base. CQ polling
+  and other requests continue while retries wait. The two-CAS uncontended
+  pair and direct RC handoff use the same operations as before.
+
+For a matched comparison, hold the topology, workload seeds, and measurement
+window constant and vary one setting at a time. Start with depth one.
+For DecLock, compare ring and successor reads at high uniform load. For
+ShiftLock, compare retry settings under Zipf and sweep depth under uniform.
+Report completed pairs per second, worst-client acquire p99, `mn_read_bytes`,
+and `cas_enqueue_retries`. The verb counters include warmup and drain,
+so divide by `total_completed` for per-pair values.
+
+
 ```bash
 python3 experiments/plot_recovery.py --output plots results/RUN_DIRECTORY
 ```

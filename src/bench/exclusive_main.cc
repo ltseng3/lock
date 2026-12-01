@@ -33,6 +33,9 @@ struct Settings {
     uint32_t distribution_id;
     uint64_t seed;
     uint64_t sample_capacity;
+    bool full_ring_prefetch;
+    uint32_t retry_base_ns;
+    uint8_t read_atomic_depth;
 
     size_t slots() const { return workers * outstanding; }
 };
@@ -60,7 +63,9 @@ void wait_control(rdma::Transport& net, Clock::time_point deadline, Handle handl
 
 Message ready_message(NodeId self, const Settings& settings) {
     Message ready = message(Kind::Ready, self);
-    ready.flags = static_cast<uint32_t>(settings.protocol);
+    ready.flags = static_cast<uint32_t>(settings.protocol) |
+                  (settings.full_ring_prefetch ? 1u << 7 : 0) |
+                  (settings.retry_base_ns << 8);
     ready.position = settings.locks;
     ready.value = settings.workers;
     ready.request = settings.outstanding;
@@ -129,7 +134,8 @@ void wait_from_memory(rdma::Transport& net, const Settings& settings, Kind expec
 
 template<Protocol protocol>
 void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
-    Client<protocol> engine(net, settings.memory, settings.slots(), layout);
+    Client<protocol> engine(net, settings.memory, settings.slots(), layout,
+                            settings.retry_base_ns, settings.seed);
     std::vector<LockPicker> pickers;
     pickers.reserve(settings.workers);
     for (size_t i = 0; i < settings.workers; ++i)
@@ -160,6 +166,7 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
         net.poll_into(batch);
         for (const auto& c : batch) engine.handle(c);
         engine.drain_local();
+        engine.progress_retries();
         for (const auto& done : engine.finished()) {
             // Match Handoff accounting: the entire pair must lie in the measurement window.
             if (done.submitted >= begin && done.released <= deadline)
@@ -190,6 +197,11 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
               << ",\"completed\":" << samples.size() << ",\"latency_samples\":" << samples.size()
               << ",\"total_completed\":" << total_completed
               << ",\"ring_slots\":" << layout.ring << ",\"lock_bytes\":" << layout.bytes_per_lock()
+              << ",\"cql_prefetch\":\""
+              << (protocol == Protocol::ShiftLock ? "none" :
+                  settings.full_ring_prefetch ? "ring" : "successor") << '"'
+              << ",\"shift_retry_base_ns\":" << settings.retry_base_ns
+              << ",\"read_atomic_depth\":" << static_cast<unsigned>(settings.read_atomic_depth)
               << ",\"acquire_p50_ns\":" << latency.acquire.p50
               << ",\"acquire_p99_ns\":" << latency.acquire.p99
               << ",\"acquire_p999_ns\":" << latency.acquire.p999
@@ -197,7 +209,8 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
               << ",\"total_p99_ns\":" << latency.total.p99
               << ",\"total_p999_ns\":" << latency.total.p999
               << ",\"mn_faa\":" << ops.faa << ",\"mn_cas\":" << ops.cas
-              << ",\"mn_reads\":" << ops.reads << ",\"mn_writes\":" << ops.writes
+              << ",\"mn_reads\":" << ops.reads << ",\"mn_read_bytes\":" << ops.read_bytes
+              << ",\"mn_writes\":" << ops.writes
               << ",\"cas_enqueue_retries\":" << ops.enqueue_retries
               << ",\"cas_clear_misses\":" << ops.clear_misses
               << ",\"cql_refetches\":" << ops.refetches << ",\"peer_sends\":" << ops.peer_sends
@@ -218,6 +231,13 @@ int main(int argc, char** argv) {
                                          distribution == "zipf_0.99" ? 3 : 0;
         if (!distribution_id) throw std::invalid_argument("invalid --distribution");
 
+        const auto prefetch = opt.get("cql-prefetch", "successor");
+        if (prefetch != "successor" && prefetch != "ring")
+            throw std::invalid_argument("--cql-prefetch must be successor or ring");
+        if ((backend != "declock" && opt.has("cql-prefetch")) ||
+            (backend != "shiftlock" && opt.has("shift-retry-base-ns")))
+            throw std::invalid_argument("retry and prefetch options require their matching backend");
+
         const Settings settings{
             backend == "declock" ? Protocol::DecLock : Protocol::ShiftLock,
             static_cast<NodeId>(bounded(opt, "memory-node", 1, 1, 255)),
@@ -228,7 +248,11 @@ int main(int argc, char** argv) {
             seconds(bounded(opt, "seconds", 5, 1, 3600)),
             seconds(bounded(opt, "timeout-seconds", 30, 1, 3600)),
             distribution, distribution_id, opt.number("seed", 1),
-            opt.number("latency-sample-capacity", 0)
+            opt.number("latency-sample-capacity", 0),
+            prefetch == "ring",
+            static_cast<uint32_t>(bounded(opt, "shift-retry-base-ns",
+                                         backend == "shiftlock" ? 1000 : 0, 0, 1000000)),
+            static_cast<uint8_t>(bounded(opt, "read-atomic-depth", 1, 1, 16))
         };
         if (settings.slots() > kMaxWorkers)
             throw std::invalid_argument("workers * outstanding exceeds the exclusive benchmark slot limit");
@@ -239,6 +263,8 @@ int main(int argc, char** argv) {
         cfg.tcp_port = static_cast<uint16_t>(bounded(opt, "port", 18515, 1, 65535));
         cfg.ib_port = static_cast<uint8_t>(bounded(opt, "ib-port", 1, 1, 255));
         cfg.device = opt.get("device", "");
+        cfg.atomic_memory_node = settings.memory;
+        cfg.read_atomic_depth = settings.read_atomic_depth;
         cfg.receive_depth = static_cast<uint32_t>(std::max<size_t>(128, 2 * settings.slots()));
         const auto has_peer = [&](NodeId id) {
             return std::any_of(cfg.peers.begin(), cfg.peers.end(),
@@ -247,7 +273,8 @@ int main(int argc, char** argv) {
         if (cfg.peers.size() < 2 || !has_peer(cfg.self) || !has_peer(settings.memory))
             throw std::invalid_argument("--peers must contain this node, memory and at least one client");
 
-        Layout layout(settings.protocol, settings.slots() * (cfg.peers.size() - 1));
+        Layout layout(settings.protocol, settings.slots() * (cfg.peers.size() - 1),
+                      settings.full_ring_prefetch);
         // The transport uses the final 16 MiB for local registered scratch.
         constexpr size_t scratch_bytes = 16ULL * 1024 * 1024;
         if (cfg.self == settings.memory) {
@@ -256,7 +283,7 @@ int main(int argc, char** argv) {
             if (layout.header(static_cast<LockId>(settings.locks)) >
                 cfg.memory_bytes - scratch_bytes)
                 throw std::invalid_argument("lock table does not fit: increase --memory-mib");
-        } else if (settings.slots() * layout.bytes_per_lock() > scratch_bytes) {
+        } else if (settings.slots() * layout.scratch_words() * sizeof(uint64_t) > scratch_bytes) {
             throw std::invalid_argument("queue prefetch buffers exceed registered client scratch");
         }
 

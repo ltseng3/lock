@@ -29,10 +29,24 @@ EXCLUSIVE_BACKENDS = {"declock": "declock_cql", "shiftlock": "shiftlock_rc_cas"}
 def sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
+def exclusive_tuning(suite: dict, backend: str) -> dict:
+    tuning = {"read_atomic_depth": suite.get("read_atomic_depth", 1)}
+    if backend == "declock":
+        tuning["cql_prefetch"] = suite.get("cql_prefetch", "successor")
+    if backend == "shiftlock":
+        tuning["shift_retry_base_ns"] = suite.get("shift_retry_base_ns", 1000)
+    return tuning
+
+
 def cases(suite: dict):
     allowed = {"cas", "mu", "handoff", *EXCLUSIVE_BACKENDS}
     if set(suite["backends"]) - allowed:
         raise ValueError("unknown backend")
+    for key, bounds in (("read_atomic_depth", (1, 16)), ("shift_retry_base_ns", (0, 1000000))):
+        if key in suite and (type(suite[key]) is not int or not bounds[0] <= suite[key] <= bounds[1]):
+            raise ValueError(f"{key} must be an integer in {bounds[0]}..{bounds[1]}")
+    if suite.get("cql_prefetch", "successor") not in ("successor", "ring"):
+        raise ValueError("cql_prefetch must be successor or ring")
     locks = suite["locks"]
     critical_section_ops = suite.get("critical_section_ops", 1)
     if type(locks) is not int or not 1 <= locks <= 1000:
@@ -159,7 +173,9 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
                 arg("warmup-seconds", suite["warmup_seconds"]), arg("seconds", suite["duration_seconds"]),
                 arg("timeout-seconds", suite["watchdog_seconds"]), arg("seed", suite["seed"] + case["repeat"]),
                 arg("memory-mib", suite.get("server_memory_mib", 512)),
-                arg("latency-sample-capacity", suite["latency_sample_capacity"])]
+                arg("latency-sample-capacity", suite["latency_sample_capacity"]),
+                *(arg(key.replace("_", "-"), value)
+                  for key, value in exclusive_tuning(suite, case["backend"]).items())]
     if node.role == "client":
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
         if "latency_sample_capacity" in suite:
@@ -504,7 +520,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 if exclusive and (record.get("implementation") != EXCLUSIVE_BACKENDS[case["backend"]] or
                                   record.get("measurement_seconds") != suite["duration_seconds"] or
                                   record.get("distribution") != case["distribution"] or
-                                  record.get("seed") != suite["seed"] + case["repeat"]):
+                                  record.get("seed") != suite["seed"] + case["repeat"] or
+                                  any(record.get(key) != value for key, value in
+                                      exclusive_tuning(suite, case["backend"]).items())):
                     raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")

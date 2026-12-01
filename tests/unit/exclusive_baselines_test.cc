@@ -133,27 +133,38 @@ struct Network {
 
 template<Protocol protocol>
 struct Trial {
-    Layout layout{protocol, 2};
-    Fabric fabric{layout};
-    Network a{fabric, 2, {}}, b{fabric, 3, {}};
-    Client<protocol, Network> first{a, 1, 1, layout}, second{b, 1, 1, layout};
+    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0)
+        : layout(protocol, 2, full_ring), fabric(layout), a{fabric, 2, {}}, b{fabric, 3, {}},
+          first(a, 1, 1, layout, retry_base_ns), second(b, 1, 1, layout, retry_base_ns) {}
+
+    Layout layout;
+    Fabric fabric;
+    Network a, b;
+    Client<protocol, Network> first, second;
 
     void submit_first() { first.submit(0, 0, Clock::now()); }
     void submit_second() { second.submit(0, 0, Clock::now()); }
 };
 
 void uncontended_paths() {
-    Trial<Protocol::DecLock> cql;
-    cql.submit_first();
-    cql.fabric.execute(2, Verb::Faa);
-    cql.fabric.deliver(2, CompletionKind::FetchAdd, cql.first);
-    cql.fabric.execute(2, Verb::Dequeue);
-    cql.fabric.deliver(2, CompletionKind::Read, cql.first);
-    const auto fc = cql.first.counters();
-    expect(cql.first.finished().size() == 1 && fc.faa == 2 && fc.reads == 1 &&
-           !fc.writes && !fc.peer_sends, "incorrect uncontended CQL verbs");
+    for (const bool full_ring : {false, true}) {
+        Trial<Protocol::DecLock> cql(full_ring);
+        cql.submit_first();
+        cql.fabric.execute(2, Verb::Faa);
+        cql.fabric.deliver(2, CompletionKind::FetchAdd, cql.first);
+        const auto& release = cql.fabric.work.front();
+        const size_t expected_offset = full_ring ? cql.layout.entry(0, 0) : cql.layout.entry(0, 1);
+        expect(release.verb == Verb::Dequeue && release.read_offset == expected_offset,
+               "CQL did not prefetch the expected slot");
+        cql.fabric.execute(2, Verb::Dequeue);
+        cql.fabric.deliver(2, CompletionKind::Read, cql.first);
+        const auto fc = cql.first.counters();
+        expect(cql.first.finished().size() == 1 && fc.faa == 2 && fc.reads == 1 &&
+               fc.read_bytes == (full_ring ? 16 : 8) && !fc.writes && !fc.peer_sends,
+               "incorrect uncontended CQL verbs");
+    }
 
-    Trial<Protocol::ShiftLock> shift;
+    Trial<Protocol::ShiftLock> shift(false, 1000);
     shift.submit_first();
     for (int i = 0; i < 2; ++i) {
         shift.fabric.execute(2, Verb::Cas);
@@ -197,18 +208,26 @@ void cql_delayed_publication() {
            "CQL failed to transfer and drain");
 }
 
-void shift_delayed_successor(bool notify_early) {
-    Trial<Protocol::ShiftLock> t;
+void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
+    Trial<Protocol::ShiftLock> t(false, retry_base_ns);
     auto& f = t.fabric;
     t.submit_first();
     f.execute(2, Verb::Cas);
     if (!notify_early) f.deliver(2, CompletionKind::CompareSwap, t.first);
 
     t.submit_second();
-    for (int i = 0; i < 2; ++i) {
-        f.execute(3, Verb::Cas);
-        f.deliver(3, CompletionKind::CompareSwap, t.second);
+    const auto before_failure = Clock::now();
+    f.execute(3, Verb::Cas);
+    f.deliver(3, CompletionKind::CompareSwap, t.second);
+    if (retry_base_ns) {
+        t.second.progress_retries(before_failure);
+        expect(!f.pending(3, Verb::Cas), "paced retry posted before the deadline");
+        t.second.progress_retries(Clock::now() + std::chrono::milliseconds(1));
     }
+    expect(f.pending(3, Verb::Cas) && f.work.back().verb == Verb::Cas && f.work.back().expected == f.at(t.layout.header(0)),
+           "retry did not reuse the returned tail");
+    f.execute(3, Verb::Cas);
+    f.deliver(3, CompletionKind::CompareSwap, t.second);
     expect(t.second.counters().enqueue_retries == 1, "missing ShiftLock CAS retry");
 
     if (!notify_early) {
@@ -236,6 +255,7 @@ void shift_delayed_successor(bool notify_early) {
 int main() {
     uncontended_paths();
     cql_delayed_publication();
-    shift_delayed_successor(false);
-    shift_delayed_successor(true);
+    shift_delayed_successor(false, 0);
+    shift_delayed_successor(false, 1000);
+    shift_delayed_successor(true, 1000);
 }

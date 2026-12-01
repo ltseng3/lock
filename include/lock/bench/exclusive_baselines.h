@@ -2,7 +2,9 @@
 
 #include "lock/rdma/transport.h"
 
+#include <algorithm>
 #include <bit>
+#include <random>
 #include <chrono>
 #include <span>
 #include <stdexcept>
@@ -26,14 +28,20 @@ constexpr uint64_t kWorkerMask = kMaxWorkers - 1;
 struct Layout {
     Protocol protocol;
     size_t ring;
+    bool full_ring_prefetch;
 
-    Layout(Protocol selected, size_t max_pending)
-        : protocol(selected), ring(0) {
+    Layout(Protocol selected, size_t max_pending, bool full_ring = false)
+        : protocol(selected), ring(0), full_ring_prefetch(full_ring) {
         if (!max_pending || max_pending > 254 * kMaxWorkers)
             throw std::invalid_argument("invalid number of benchmark workers");
         if (protocol == Protocol::DecLock) ring = std::bit_ceil(max_pending);
     }
 
+    size_t release_read_words() const {
+        if (protocol == Protocol::ShiftLock) return 0;
+        return full_ring_prefetch ? ring : 1;
+    }
+    size_t scratch_words() const { return 1 + release_read_words(); }
     size_t bytes_per_lock() const { return (1 + ring) * sizeof(uint64_t); }
     size_t header(LockId id) const { return rdma::kLogOffset + id * bytes_per_lock(); }
     size_t index(uint64_t ticket) const { return ticket & (ring - 1); }
@@ -44,6 +52,7 @@ struct Layout {
 
 struct Counters {
     uint64_t faa = 0, cas = 0, reads = 0, writes = 0;
+    uint64_t read_bytes = 0;
     uint64_t enqueue_retries = 0, clear_misses = 0, refetches = 0;
     uint64_t peer_sends = 0, local_notifications = 0;
 };
@@ -56,14 +65,18 @@ struct Finished {
 template<Protocol protocol, class Network = rdma::Transport>
 class Client {
 public:
-    Client(Network& net, NodeId memory, size_t workers, Layout layout)
-        : net_(net), self_(net.self()), memory_(memory), layout_(layout), workers_(workers) {
+    Client(Network& net, NodeId memory, size_t workers, Layout layout,
+           uint32_t retry_base_ns = 0, uint64_t seed = 1)
+        : net_(net), self_(net.self()), memory_(memory), layout_(layout),
+          scratch_words_(layout.scratch_words()), workers_(workers),
+          retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)) {
         if (!workers || workers > kMaxWorkers || layout.protocol != protocol)
             throw std::invalid_argument("invalid exclusive benchmark client layout");
         scratch_ = static_cast<uint64_t*>(
-            net_.allocate(workers * layout_.bytes_per_lock(), 64));
+            net_.allocate(workers * scratch_words_ * sizeof(uint64_t), 64));
         finished_.reserve(workers);
         local_messages_.reserve(2 * workers);
+        if (retry_base_ns_) retries_.reserve(workers);
     }
 
     void submit(size_t slot, LockId lock, Clock::time_point now) {
@@ -83,9 +96,9 @@ public:
             w.request = make_request_id(self_, (++w.generation << kWorkerBits) | slot);
             w.successor = 0;
             w.expected = 0;
+            w.retry_step = 0;
             w.phase = Phase::ShiftEnqueue;
-            ++counters_.cas;
-            net_.compare_swap(memory_, result(slot), w.offset, 0, w.request, work_id(slot));
+            shift_enqueue(slot);
         }
     }
 
@@ -116,6 +129,21 @@ public:
         local_messages_.clear();
     }
 
+    void progress_retries() {
+        if constexpr (protocol == Protocol::ShiftLock) {
+            if (!retries_.empty()) progress_retries(Clock::now());
+        }
+    }
+
+    void progress_retries(Clock::time_point now) {
+        while (!retries_.empty() && retries_.front().when <= now) {
+            std::pop_heap(retries_.begin(), retries_.end(), later_retry);
+            const auto slot = retries_.back().slot;
+            retries_.pop_back();
+            shift_enqueue(slot);
+        }
+    }
+
     std::span<const Finished> finished() const { return finished_; }
     void clear_finished() { finished_.clear(); }
     size_t active() const { return active_; }
@@ -136,11 +164,21 @@ private:
         bool grant_seen = false;
         uint64_t generation = 0;
         uint64_t expected = 0;
+        unsigned retry_step = 0;
         RequestId request = 0, successor = 0;
     };
 
+    struct Retry {
+        Clock::time_point when;
+        size_t slot;
+    };
+
+    static bool later_retry(const Retry& lhs, const Retry& rhs) {
+        return lhs.when > rhs.when;
+    }
+
     static WorkId work_id(size_t slot) { return slot + 1; }
-    uint64_t* result(size_t slot) { return scratch_ + slot * (1 + layout_.ring); }
+    uint64_t* result(size_t slot) { return scratch_ + slot * scratch_words_; }
 
     void finish(size_t slot) {
         auto& w = workers_[slot];
@@ -168,9 +206,14 @@ private:
             ++counters_.faa;
             ++counters_.reads;
             // Adding 2^24-1 decrements nonzero occupancy and advances the head.
+            // An exclusive holder knows its own ticket, so the next slot
+            // is known before the FAA. Keep the whole ring for A/B runs.
+            const auto words = scratch_words_ - 1;
+            const auto read_offset = layout_.full_ring_prefetch
+                ? w.offset + sizeof(uint64_t) : layout_.entry(w.lock, w.ticket + 1);
+            counters_.read_bytes += words * sizeof(uint64_t);
             net_.fetch_add_read(memory_, result(slot), w.offset, kRouteMask,
-                                {result(slot) + 1, layout_.ring},
-                                w.offset + sizeof(uint64_t), work_id(slot));
+                                {result(slot) + 1, words}, read_offset, work_id(slot));
         } else if (w.successor) {
             shift_grant(slot);
         } else {
@@ -191,11 +234,11 @@ private:
             const uint64_t head = old >> kRouteBits;
             if (pending >= layout_.ring || head + pending >= kTicketLimit - 1)
                 throw std::runtime_error("CQL ring or ticket overflow");
+            w.ticket = head + pending;
             if (!pending) {
                 release(slot);
                 return;
             }
-            w.ticket = head + pending;
             w.phase = Phase::CqlPublish;
             ++counters_.writes;
             const uint64_t entry = (w.ticket << kRouteBits) |
@@ -213,11 +256,13 @@ private:
             if (kind != CompletionKind::Read) break;
             const uint64_t old = *result(slot);
             const uint64_t pending = old & kRouteMask;
-            if (!pending) throw std::runtime_error("dequeued an empty CQL ring");
+            if (!pending || (old >> kRouteBits) != w.ticket)
+                throw std::runtime_error("CQL release did not match queue head");
             if (pending == 1) finish(slot);
             else {
-                w.next_ticket = (old >> kRouteBits) + 1;
-                cql_grant_or_refetch(slot, result(slot)[1 + layout_.index(w.next_ticket)]);
+                w.next_ticket = w.ticket + 1;
+                const auto index = layout_.full_ring_prefetch ? layout_.index(w.next_ticket) : 0;
+                cql_grant_or_refetch(slot, result(slot)[1 + index]);
             }
             return;
         }
@@ -244,9 +289,30 @@ private:
             w.phase = Phase::CqlRefetch;
             ++counters_.reads;
             ++counters_.refetches;
+            counters_.read_bytes += sizeof(uint64_t);
             net_.read_word(memory_, result(slot), layout_.entry(w.lock, w.next_ticket),
                            work_id(slot));
         }
+    }
+
+    void shift_enqueue(size_t slot) {
+        const auto& w = workers_[slot];
+        ++counters_.cas;
+        net_.compare_swap(memory_, result(slot), w.offset, w.expected, w.request, work_id(slot));
+    }
+
+    void schedule_retry(size_t slot) {
+        if (!retry_base_ns_) {
+            shift_enqueue(slot);
+            return;
+        }
+        auto& w = workers_[slot];
+        const uint64_t window = uint64_t{retry_base_ns_} << w.retry_step;
+        w.retry_step = std::min(w.retry_step + 1, 4u);
+        // Wait between half and all of the current window; cap at 16x.
+        const auto delay = std::chrono::nanoseconds(window - rng_() % (1 + window / 2));
+        retries_.push_back({Clock::now() + delay, slot});
+        std::push_heap(retries_.begin(), retries_.end(), later_retry);
     }
 
     void shift_completion(size_t slot, rdma::CompletionKind kind) {
@@ -258,8 +324,7 @@ private:
             if (old != w.expected) {
                 w.expected = old;
                 ++counters_.enqueue_retries;
-                ++counters_.cas;
-                net_.compare_swap(memory_, result(slot), w.offset, old, w.request, work_id(slot));
+                schedule_retry(slot);
             } else if (!old) {
                 release(slot);
             } else {
@@ -329,7 +394,11 @@ private:
     Network& net_;
     NodeId self_, memory_;
     Layout layout_;
+    size_t scratch_words_;
     std::vector<Worker> workers_;
+    uint32_t retry_base_ns_;
+    std::minstd_rand rng_;
+    std::vector<Retry> retries_;
     uint64_t* scratch_ = nullptr;
     size_t active_ = 0;
     Counters counters_;

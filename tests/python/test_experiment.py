@@ -23,6 +23,24 @@ class TestExperiment(unittest.TestCase):
         self.assertEqual(command[0], "./build/lock_rdma_smoke")
         self.assertFalse(any(arg.startswith("--handoff-") for arg in command))
 
+    def test_exclusive_tuning_reaches_the_correct_binary(self):
+        suite = dict(self.suite, backends=["declock", "shiftlock"], critical_section_ops=0,
+                     outstanding=[1], latency_sample_capacity=2000000,
+                     cql_prefetch="ring", shift_retry_base_ns=0, read_atomic_depth=4)
+        for backend, selected, excluded in (
+            ("declock", "--cql-prefetch=ring", "--shift-retry-base-ns"),
+            ("shiftlock", "--shift-retry-base-ns=0", "--cql-prefetch"),
+        ):
+            case = next(case for case in cases(suite) if case["backend"] == backend)
+            for node_id in (1, 4):
+                argv = process_command(self.topo, self.topo.by_id(node_id), suite, case)
+                self.assertEqual(argv[0], "./build/lock_exclusive_bench")
+                self.assertIn(selected, argv)
+                self.assertIn("--read-atomic-depth=4", argv)
+                self.assertFalse(any(arg.startswith(excluded) for arg in argv))
+        with self.assertRaisesRegex(ValueError, "read_atomic_depth"):
+            next(cases(dict(suite, read_atomic_depth=17)))
+
     def test_remote_timeout_reports_stage_and_command_output(self):
         node = self.topo.by_id(1)
         failure = subprocess.TimeoutExpired(["ssh"], 30, output=b"configure reached this step")

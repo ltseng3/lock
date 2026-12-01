@@ -15,6 +15,7 @@ struct Write {
     size_t offset;
     WorkId end;
     size_t lane;
+    std::vector<std::byte> records = {};
 };
 struct Send {
     NodeId peer;
@@ -61,9 +62,9 @@ void Transport::write_inline_words(NodeId peer, std::span<const uint64_t> words,
                                    size_t offset, WorkId end, size_t lane) {
     writes.push_back({peer, {words.begin(), words.end()}, offset, end, lane});
 }
-void Transport::write_published_words(NodeId peer, std::span<const uint64_t> words,
-                                     size_t offset, size_t frontier, WorkId end, size_t lane) {
-    writes.push_back({peer, {words.begin(), words.end()}, offset, end, lane});
+void Transport::write_published_records(NodeId peer, std::span<const std::byte> records,
+                                       size_t offset, size_t frontier, WorkId end, size_t lane) {
+    writes.push_back({peer, {}, offset, 0, lane, {records.begin(), records.end()}});
     writes.push_back({peer, {end}, frontier, end, lane});
 }
 void Transport::send_batch(NodeId peer, std::span<const Message> messages,
@@ -75,6 +76,17 @@ void Transport::send_batch(NodeId peer, std::span<const Message> messages,
 namespace {
 Message acquire(uint64_t sequence, LockId lock = 1) {
     return message(Kind::Acquire, 6, lock, make_request_id(6, sequence));
+}
+constexpr HandoffDeadline compact_deadline{50'000'000, 1'000, 10'000, 0, false, 1'000'000};
+
+void test_compact_deadline() {
+    const auto max_deadline = compact_deadline.epoch_ns + HandoffDeadline::max_offset_ns;
+    require(compact_deadline.decode(compact_deadline.encode(max_deadline)) == max_deadline);
+    const auto issued = compact_deadline.expires_at(2'000'999);
+    require(issued == 52'000'000 && compact_deadline.decode(compact_deadline.encode(issued)) == issued);
+    rejected([&] { compact_deadline.encode(max_deadline + 1'000); });
+    rejected([&] { compact_deadline.encode(issued + 1); });
+    rejected([&] { compact_deadline.decode(0); });
 }
 void test_progress() {
     ReplicationProgress p(4);
@@ -147,27 +159,27 @@ void test_log(rdma::Transport& net) {
     rejected([&] { log.on_write_complete(5, 7); });
 }
 void test_fixed_deadline_log(rdma::Transport& net) {
-    for (size_t count : {1, 8, 9, 16}) {
+    for (size_t count : {1, 10, 11, 16}) {
         writes.clear();
-        MuCompactLog log(net, {1, 2, 3}, 128, 128, 0, 1, true, 4, 2);
+        MuCompactLog log(net, {1, 2, 3}, 128, 128, 0, 1, compact_deadline, 4, 2);
         std::vector<Message> batch;
-        std::vector<uint64_t> expected_words;
         for (size_t i = 0; i < count; ++i) {
             auto item = acquire(8 + i);
-            item.deadline_ns = 5'000'000 + i;
+            item.deadline_ns = 5'000'000 + i * HandoffDeadline::tick_ns;
             batch.push_back(item);
-            expected_words.push_back(pack_mu_command(item));
-            expected_words.push_back(item.deadline_ns);
         }
         log.append_batch(batch);
         require(!log.next_committed());
         require(writes.size() == 2 && writes.front().peer == 3);
-        require(writes.front().words == expected_words);
+        require(writes.front().records.size() == count * kHandoffDeadlineRecordBytes);
         require(writes.front().offset == handoff_deadline_record_offset(net.memory_bytes(), 4));
         require(writes.back().words == std::vector<uint64_t>({4 + count}));
         require(writes.back().offset == handoff_frontier_offset(net.memory_bytes()));
         log.on_write_complete(3, 4 + count);
         for (size_t i = 0; i < count; ++i) {
+            const auto record = unpack_handoff_record(
+                writes.front().records.data() + i * kHandoffDeadlineRecordBytes, compact_deadline);
+            require(record.request == batch[i].request && record.deadline_ns == batch[i].deadline_ns);
             const auto committed = log.next_committed();
             require(committed && committed->global_slot == 4 + i &&
                     committed->command.request == batch[i].request &&
@@ -195,7 +207,7 @@ void test_fixed_lane_publication() {
     const size_t lanes = 2;
     const auto capacity = handoff_log_capacity(net.memory_bytes(), true, lanes);
     const CompactLaneLayout layout(capacity, 1, lanes);
-    MuCompactLog log(net, {1, 2, 3}, 8, capacity, 1, lanes, true, 3);
+    MuCompactLog log(net, {1, 2, 3}, 8, capacity, 1, lanes, compact_deadline, 3);
     auto item = acquire(1, 1);
     item.deadline_ns = 5'000'000;
     log.append_batch({&item, 1});
@@ -213,7 +225,7 @@ void test_fixed_lane_publication() {
 
 void test_stalled_follower_isolation(rdma::Transport& net) {
     quarantined.clear();
-    MuCompactLog log(net, {1, 2, 3}, 256, 512, 0, 1, true);
+    MuCompactLog log(net, {1, 2, 3}, 256, 512, 0, 1, compact_deadline);
     auto append = [&](uint64_t index) {
         auto item = acquire(index);
         item.deadline_ns = 5'000'000;
@@ -335,6 +347,7 @@ int main() {
     lock::rdma::Transport net(cfg);
     test_progress();
     test_log(net);
+    test_compact_deadline();
     test_fixed_deadline_log(net);
     test_stalled_follower_isolation(net);
     test_fixed_lane_publication();

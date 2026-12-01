@@ -660,9 +660,8 @@ void Transport::read_range(NodeId peer, void* result, size_t bytes,
                            size_t offset, WorkId id) {
     auto& x = *impl_;
     x.verify_remote(peer, offset, bytes);
-    if ((offset % 8) || !bytes || bytes > UINT32_MAX || !x.is_local(result, bytes) ||
-        (reinterpret_cast<uintptr_t>(result) % 8))
-        throw std::invalid_argument("READ result and remote offset must be aligned");
+    if (!bytes || bytes > UINT32_MAX || !x.is_local(result, bytes))
+        throw std::invalid_argument("invalid RDMA READ range");
     auto& c = x.conn(peer);
     x.require_peer(c);
     ibv_sge sge{};
@@ -679,6 +678,8 @@ void Transport::read_range(NodeId peer, void* result, size_t bytes,
     c.unsignaled_posted = 0;
 }
 void Transport::read_word(NodeId peer, uint64_t* result, size_t offset, WorkId id) {
+    if (offset % alignof(uint64_t) || reinterpret_cast<uintptr_t>(result) % alignof(uint64_t))
+        throw std::invalid_argument("word READ requires aligned addresses");
     read_range(peer, result, sizeof(*result), offset, id);
 }
 bool Transport::peer_failed(NodeId peer) const {
@@ -716,23 +717,21 @@ void Transport::fence_peer(NodeId peer) {
         c.qp = nullptr;
     }
 }
-void Transport::write_published_words(NodeId peer, std::span<const uint64_t> words,
-                                      size_t offset, size_t frontier_offset, WorkId end, size_t lane) {
+void Transport::write_published_records(NodeId peer, std::span<const std::byte> records,
+                                        size_t offset, size_t frontier_offset, WorkId end, size_t lane) {
     auto& x = *impl_;
     auto& c = x.conn(peer);
     x.require_peer(c);
-    constexpr size_t words_per_write = kInlineWriteBytes / sizeof(uint64_t);
-    if (words.empty() || words.size() % 2 || words.size() > 2 * words_per_write ||
-        !end || offset % 8 || frontier_offset % 8)
+    if (records.empty() || records.size() > 2 * kInlineWriteBytes || !end || frontier_offset % 8)
         throw std::invalid_argument("invalid deadline replication batch");
-    x.verify_remote(peer, offset, words.size_bytes());
+    x.verify_remote(peer, offset, records.size());
     x.verify_remote(peer, frontier_offset, sizeof(end));
     if (c.client_lanes || lane > c.extra_qps.size())
         throw std::invalid_argument("invalid deadline replication lane");
     if (replication_peer_failed(peer, lane)) throw PeerUnavailable("replication lane quarantined");
     auto* qp = lane ? c.extra_qps[lane - 1].qp : c.qp;
 
-    const size_t payload_writes = words.size() > words_per_write ? 2 : 1;
+    const size_t payload_writes = (records.size() + kInlineWriteBytes - 1) / kInlineWriteBytes;
     ibv_sge sges[3]{};
     ibv_send_wr wrs[3]{}, *bad = nullptr;
     for (size_t i = 0; i <= payload_writes; ++i) {
@@ -744,10 +743,9 @@ void Transport::write_published_words(NodeId peer, std::span<const uint64_t> wor
             sge.addr = reinterpret_cast<uintptr_t>(&end);
             sge.length = sizeof(end);
         } else {
-            const size_t first = i * words_per_write;
-            const size_t count = std::min(words_per_write, words.size() - first);
-            sge.addr = reinterpret_cast<uintptr_t>(words.data() + first);
-            sge.length = count * sizeof(uint64_t);
+            const size_t first = i * kInlineWriteBytes;
+            sge.addr = reinterpret_cast<uintptr_t>(records.data() + first);
+            sge.length = std::min(kInlineWriteBytes, records.size() - first);
             remote = offset + first * sizeof(uint64_t);
         }
         wr.wr_id = encode(Tag::Write, peer, frontier ? end : 0);
@@ -759,7 +757,8 @@ void Transport::write_published_words(NodeId peer, std::span<const uint64_t> wor
         wr.wr.rdma.rkey = c.remote.rkey;
         wr.next = frontier ? nullptr : &wrs[i + 1];
     }
-    // An ordered frontier publishes both payload chunks with one CQE.
+    // Payload writes can split a record. The ordered frontier covers only
+    // complete records, and its CQE is the only one used for commitment.
     x.check_post(c, ibv_post_send(qp, wrs, &bad), "post deadline records and frontier", lane);
     (lane ? c.extra_qps[lane - 1].unsignaled_posted : c.unsignaled_posted) = 0;
 }

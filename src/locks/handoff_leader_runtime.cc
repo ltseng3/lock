@@ -65,13 +65,10 @@ void replication_loop(Shared& s, rdma::Transport& net,
                       HandoffDeadline deadline, bool promoted, uint64_t recovered) {
     pthread_setname_np(pthread_self(), ("lock-repl-" + std::to_string(lane)).c_str());
     try {
-        // Half the registered log area holds 8-byte replicated headers. The
-        // adjacent half holds one 8-byte marker per slot, written by the
-        // completed client to the leader's NIC-exposed memory.
         const bool fixed = deadline.enabled();
         const size_t capacity = handoff_log_capacity(net.memory_bytes(), fixed, lane_count);
         MuCompactLog log(net, replicas, window, capacity, lane, lane_count,
-                         fixed, recovered, promoted ? replicas.front() : 0);
+                         deadline, recovered, promoted ? replicas.front() : 0);
         HandoffState state(lock_count, prepared_window, gc, deadline);
         std::deque<Message> append_pending;
         std::vector<rdma::Completion> cqes;

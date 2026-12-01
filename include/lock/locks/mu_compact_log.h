@@ -1,4 +1,5 @@
 #pragma once
+#include "lock/locks/handoff_deadline.h"
 #include "lock/locks/lane_layout.h"
 #include "lock/locks/mu_encoding.h"
 #include "lock/locks/replicated_log.h"
@@ -24,7 +25,7 @@ public:
     MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
                  size_t window, size_t capacity_limit = 0,
                  size_t lane = 0, size_t lane_count = 1,
-                 bool deadlines = false, uint64_t recovered = 0, NodeId old_leader = 0);
+                 HandoffDeadline deadline = {}, uint64_t recovered = 0, NodeId old_leader = 0);
     // The caller gathers only work already available, up to this limit.
     // Zero means backpressure from the commit ring or a follower SQ.
     size_t available() const;
@@ -47,7 +48,7 @@ private:
     ReplicationProgress progress_;
     size_t lane_, lane_count_;
     uint64_t applied_ = 0;
-    bool deadlines_;
+    HandoffDeadline deadline_;
     std::vector<bool> failed_;
     struct FollowerStall {
         Clock::time_point since;

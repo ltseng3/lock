@@ -25,13 +25,23 @@ a fixed-deadline mode with three replicas and independent replication lanes.
 ### Acquiring and releasing a lock
 
 1. The client submits an acquisition with a fresh request ID and an absolute
-   deadline. The leader packs it into a pair of 64-bit words. The first word
-   identifies the request, and the second contains its deadline.
+   deadline rounded down to a microsecond. The leader serializes a 12-byte
+   record: the existing 8-byte command followed by a 4-byte microsecond
+   offset from the shared trial epoch. Release markers and frontiers stay
+   8-byte aligned. The runner supplies the same epoch to all participants,
+   including the replacement. Direct launches require
+   `--handoff-epoch-us` with that same value on every node.
+   The epoch allows about 71 minutes of deadlines. Issuance stops before
+   an offset could wrap. `Pack fixed-deadline Handoff records into 12 bytes`
+   is the format change to revert for the old layout. Either format requires
+   a fresh run with the same build on every participant.
 2. The leader writes a batch of records to each follower before publishing
    its end index with an ordered, signaled WRITE on the same queue pair.
    The leader counts its own copy and advances the committed prefix when a
    follower's completion establishes a majority. The full batch can hold
-   16 acquisitions across two inline payload WRITEs.
+   16 acquisitions across two inline payload WRITEs. A 128-byte inline WRITE
+   fits ten complete records. Recovery trusts only the published prefix,
+   so a payload WRITE may end within a record.
 3. The leader sends `ORDER` to the requesting client and, in the push path,
    `NEXT` to its immediate predecessor on that key. `ORDER` establishes the
    predecessor. If one exists, the client waits for a matching `HANDOFF` or

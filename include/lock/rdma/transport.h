@@ -100,8 +100,8 @@ public:
     void fence_peer(NodeId peer);
     void read_range(NodeId peer, void* result, size_t bytes,
                     size_t remote_offset, WorkId work_id);
-    void write_published_words(NodeId peer, std::span<const uint64_t> words,
-                               size_t offset, size_t frontier_offset, WorkId end, size_t lane = 0);
+    void write_published_records(NodeId peer, std::span<const std::byte> records,
+                                 size_t offset, size_t frontier_offset, WorkId end, size_t lane);
     void read_word(NodeId peer, uint64_t* result, size_t remote_offset,
                    WorkId work_id);
     void compare_swap(NodeId peer, uint64_t* result, size_t remote_offset,

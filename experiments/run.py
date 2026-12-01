@@ -164,6 +164,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
                           suite.get("handoff_inflight_window", 512)))
     if "fixed_handoff" in suite and case["backend"] == "handoff":
         fixed = suite["fixed_handoff"]
+        if "handoff_epoch_us" in case:
+            common.append(arg("handoff-epoch-us", case["handoff_epoch_us"]))
         for key in ("lease_us", "clock_error_us", "work_bound_us"):
             common.append(arg("handoff-" + key.replace("_", "-"), fixed[key]))
         common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
@@ -384,6 +386,11 @@ def follower_progress(clients: list[dict], kill_ns: int) -> dict:
 
 def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
              remote_dir: str, output_dir: pathlib.Path, smoke: bool = False) -> dict:
+    fixed = suite.get("fixed_handoff", {}) if not smoke else {}
+    if fixed:
+        # Every participant, including the future replacement, gets the same
+        # epoch. Allow slack for clock offset at startup.
+        case = dict(case, handoff_epoch_us=time.time_ns() // 1000 - 1_000_000)
     name = ("smoke" if smoke else
             f"{case['backend']}-{case['distribution']}-k{case.get('workers', 1)}-w{case['outstanding']}"
             f"-l{case['locks']}-cs{case['critical_section_ops']}-gc{case['handoff_gc']}-r{case['repeat']}")
@@ -404,7 +411,6 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
         manifest["dry_run"] = True
         (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         return manifest
-    fixed = suite.get("fixed_handoff", {}) if not smoke else {}
     supervisors = (set(topo.replicas) if fixed.get("leader_crash_ms") else set())
     if fixed.get("client_crash_ms"):
         supervisors.add(fixed["victim"])

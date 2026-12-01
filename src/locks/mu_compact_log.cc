@@ -2,6 +2,7 @@
 #include "lock/locks/handoff_layout.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <stdexcept>
 
 namespace lock {
@@ -33,15 +34,15 @@ std::vector<NodeId> follower_ids(NodeId self, std::vector<NodeId> replicas) {
 
 MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
                            size_t window, size_t capacity_limit,
-                           size_t lane, size_t lane_count, bool deadlines,
+                           size_t lane, size_t lane_count, HandoffDeadline deadline,
                            uint64_t recovered, NodeId old_leader)
     : net_(net), followers_(follower_ids(net.self(), std::move(replicas))),
       ring_(window), layout_(log_capacity(net.memory_bytes(), capacity_limit),
                             lane, lane_count),
-      progress_(followers_.size(), recovered, deadlines ? kDeadlineBatchCredits :
+      progress_(followers_.size(), recovered, deadline.enabled() ? kDeadlineBatchCredits :
                 ReplicationProgress::max_outstanding_batches), lane_(lane), lane_count_(lane_count), applied_(recovered),
-      deadlines_(deadlines), failed_(followers_.size(), false) {
-    if (deadlines && (window > 256 || followers_.size() != 2))
+      deadline_(deadline), failed_(followers_.size(), false) {
+    if (deadline_.enabled() && (window > 256 || followers_.size() != 2 || !deadline_.epoch_ns))
         throw std::invalid_argument("deadline replication requires three replicas and a window <= 256");
     if (recovered > layout_.capacity())
         throw std::out_of_range("recovered prefix exceeds log capacity");
@@ -67,31 +68,30 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
     const uint64_t end = begin + mutations.size();
     const uint64_t first = layout_.global_slot(begin);
     (void)layout_.global_slot(end - 1); // Validate the whole range before posting.
-    const size_t stride = deadlines_ ? 2 : 1;
-    const size_t offset = rdma::kLogOffset + first * stride * sizeof(uint64_t);
-    std::array<uint64_t, 2 * max_batch> words;
+    const bool fixed = deadline_.enabled();
+    const size_t stride = fixed ? kHandoffDeadlineRecordBytes : sizeof(uint64_t);
+    const size_t offset = rdma::kLogOffset + first * stride;
+    std::array<uint64_t, max_batch> words;
+    std::array<std::byte, max_batch * kHandoffDeadlineRecordBytes> records;
     for (size_t i = 0; i < mutations.size(); ++i) {
         const auto& command = mutations[i];
-        words[i * stride] = pack_mu_command(command);
-        if (deadlines_) {
-            if (!command.deadline_ns || message_kind(command) != Kind::Acquire)
-                throw std::invalid_argument("invalid deadline-bearing acquisition");
-            words[i * stride + 1] = command.deadline_ns;
-        }
+        if (fixed) pack_handoff_record(records.data() + i * stride, command, deadline_);
+        else words[i] = pack_mu_command(command);
         ring_[(begin + i) % ring_.size()] = {begin + i, command};
     }
-    const auto payload = std::span<const uint64_t>(words.data(), mutations.size() * stride);
-    std::copy(payload.begin(), payload.end(), static_cast<uint64_t*>(net_.at(offset, payload.size_bytes())));
+    const size_t bytes = mutations.size() * stride;
+    std::memcpy(net_.at(offset, bytes), fixed ? static_cast<const void*>(records.data())
+                                             : static_cast<const void*>(words.data()), bytes);
     // Only completion of the ordered frontier WRITE contributes to commitment.
     for (size_t i = 0; i < followers_.size(); ++i) {
         if (failed_[i]) continue;
         const NodeId peer = followers_[i];
-        if (!deadlines_) {
-            net_.write_inline_words(peer, payload, offset, end, lane_);
+        if (!fixed) {
+            net_.write_inline_words(peer, {words.data(), mutations.size()}, offset, end, lane_);
             continue;
         }
         try {
-            net_.write_published_words(peer, payload, offset,
+            net_.write_published_records(peer, {records.data(), bytes}, offset,
                 handoff_frontier_offset(net_.memory_bytes(), lane_, lane_count_), end, lane_);
         } catch (const rdma::PeerUnavailable&) {
             on_peer_failed(peer);
@@ -101,7 +101,7 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
 }
 
 std::optional<NodeId> MuCompactLog::isolate_stalled_follower(Clock::time_point now) {
-    if (!deadlines_) return std::nullopt;
+    if (!deadline_.enabled()) return std::nullopt;
     for (size_t i = 0; i < followers_.size(); ++i) {
         auto& stall = follower_stalls_[i];
         if (!progress_.can_isolate_follower(i)) {
@@ -128,7 +128,7 @@ std::optional<NodeId> MuCompactLog::isolate_stalled_follower(Clock::time_point n
 
 void MuCompactLog::on_peer_failed(NodeId peer) {
     const auto found = std::find(followers_.begin(), followers_.end(), peer);
-    if (!deadlines_ || found == followers_.end())
+    if (!deadline_.enabled() || found == followers_.end())
         throw std::runtime_error("unexpected replication peer failure");
     const size_t index = static_cast<size_t>(found - followers_.begin());
     failed_[index] = true;

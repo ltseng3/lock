@@ -115,7 +115,7 @@ std::vector<uint64_t> recover_handoff(rdma::Transport& net, const std::vector<No
         for (uint64_t begin = std::min(local, remote); begin < recovered[lane];) {
             const size_t count = std::min<uint64_t>(chunk, recovered[lane] - begin);
             const size_t offset = handoff_deadline_record_offset(bytes, layout.global_slot(begin), lanes);
-            const size_t length = count * 2 * sizeof(uint64_t);
+            const size_t length = count * kHandoffDeadlineRecordBytes;
             auto* data = net.at(offset, length);
             if (local < remote) link.read(data, length, offset);
             else link.write(data, length, offset);
@@ -130,7 +130,8 @@ std::vector<uint64_t> recover_handoff(rdma::Transport& net, const std::vector<No
     struct Pending { uint64_t slot, request, deadline; };
     std::vector<Pending> unresolved;
     auto* remote_markers = static_cast<uint64_t*>(net.allocate(chunk * sizeof(uint64_t)));
-    auto* records = static_cast<uint64_t*>(net.at(rdma::kLogOffset, capacity * 16));
+    const auto* records = static_cast<const std::byte*>(
+        net.at(rdma::kLogOffset, capacity * kHandoffDeadlineRecordBytes));
     const size_t marker_base = handoff_marker_offset(bytes, 0, true, lanes);
     auto* markers = static_cast<uint64_t*>(net.at(marker_base, capacity * sizeof(uint64_t)));
     uint64_t expired = 0;
@@ -143,9 +144,9 @@ std::vector<uint64_t> recover_handoff(rdma::Transport& net, const std::vector<No
             const uint64_t now = HandoffDeadline::now();
             for (size_t n = 0; n < count; ++n) {
                 const auto i = first + n;
-                const auto cmd = unpack_mu_command(records[2 * i]);
-                const auto end = records[2 * i + 1];
-                if (!end || message_kind(cmd) != Kind::Acquire || cmd.lock_id >= locks ||
+                const auto cmd = unpack_handoff_record(records + i * kHandoffDeadlineRecordBytes, deadline);
+                const auto end = cmd.deadline_ns;
+                if (message_kind(cmd) != Kind::Acquire || cmd.lock_id >= locks ||
                     lock_lane(cmd.lock_id, lanes) != lane)
                     throw std::runtime_error("invalid recovered Handoff acquisition");
                 if (load(markers[i]) == cmd.request || remote_markers[n] == cmd.request) {

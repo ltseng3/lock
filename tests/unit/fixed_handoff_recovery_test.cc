@@ -73,29 +73,37 @@ int main() {
     rdma::Config cfg;
     cfg.memory_bytes = rdma::kLogOffset + kHandoffScratchReserve + 4096;
     rdma::Transport net(cfg);
+    const auto epoch = HandoffDeadline::now() / HandoffDeadline::tick_ns * HandoffDeadline::tick_ns -
+                       1'000'000'000;
+    const HandoffDeadline clock{100'000, 1'000, 10'000, 0, false, epoch};
     const auto frontier = handoff_frontier_offset(net.memory_bytes()) / 8;
-    auto record = [&](uint64_t* memory, uint64_t slot, RequestId id, uint64_t end) {
-        const auto offset = handoff_deadline_record_offset(net.memory_bytes(), slot) / 8;
-        memory[offset] = pack_mu_command(message(Kind::Acquire, request_node(id), 0, id));
-        memory[offset + 1] = end;
+    auto record = [&](uint64_t* memory, uint64_t slot, RequestId id, uint64_t end, LockId key = 0,
+                      size_t lanes = 1) {
+        const auto offset = handoff_deadline_record_offset(net.memory_bytes(), slot, lanes);
+        auto cmd = message(Kind::Acquire, request_node(id), key, id);
+        cmd.deadline_ns = end;
+        pack_handoff_record(reinterpret_cast<std::byte*>(memory) + offset, cmd, clock);
     };
     auto marker = [&](uint64_t slot) {
         return handoff_marker_offset(net.memory_bytes(), slot, true) / 8;
     };
     const auto a = make_request_id(4, 1), b = make_request_id(5, 1);
     const auto c = make_request_id(6, 1);
-    const auto future = HandoffDeadline::now() + 60'000'000'000;
+    const auto future = epoch + 60'000'000'000;
     record(local, 0, a, future);
     record(remote, 0, a, future);
     local[frontier] = 1;
-    record(remote, 1, b, 1); // Published only at the witness.
-    record(remote, 2, c, 0); // Torn and outside the publication frontier.
+    record(remote, 1, b, epoch + 1'000); // The repair starts at an unaligned record.
+    // A torn record outside the frontier has a command but no valid deadline.
+    const auto torn = pack_mu_command(message(Kind::Acquire, request_node(c), 0, c));
+    std::memcpy(reinterpret_cast<std::byte*>(remote) + handoff_deadline_record_offset(net.memory_bytes(), 2),
+                &torn, sizeof(torn));
     remote[frontier] = 2;
     remote[marker(0)] = a; // Avoid waiting for A's future deadline.
     remote[marker(1)] = c; // Wrong ID provides no cessation evidence for B.
     install_handoff_promotion_trigger();
     std::raise(SIGUSR1);
-    require(recover_handoff(net, {1, 2, 3}, {100, 1, 10}, 1, 1) == std::vector<uint64_t>{2});
+    require(recover_handoff(net, {1, 2, 3}, clock, 1, 1) == std::vector<uint64_t>{2});
     require(local[frontier] == 2 && local[marker(0)] == a && local[marker(1)] == b);
     require(remote[marker(1)] == b && local[marker(2)] == 0);
 
@@ -105,24 +113,19 @@ int main() {
     const auto capacity = handoff_log_capacity(multi.memory_bytes(), true, lane_count);
     const CompactLaneLayout layout(capacity, 1, lane_count);
     const auto lane1 = layout.global_slot(0);
-    auto put = [&](uint64_t* memory, uint64_t slot, LockId key, RequestId id) {
-        const auto offset = handoff_deadline_record_offset(multi.memory_bytes(), slot, lane_count) / 8;
-        memory[offset] = pack_mu_command(message(Kind::Acquire, request_node(id), key, id));
-        memory[offset + 1] = future;
-    };
     auto frontier_at = [&](size_t lane) {
         return handoff_frontier_offset(multi.memory_bytes(), lane, lane_count) / 8;
     };
     auto marker_at = [&](uint64_t slot) {
         return handoff_marker_offset(multi.memory_bytes(), slot, true, lane_count) / 8;
     };
-    put(remote, 0, 0, a);
-    put(local, lane1, 1, b);
+    record(remote, 0, a, future, 0, lane_count);
+    record(local, lane1, b, future, 1, lane_count);
     remote[frontier_at(0)] = 1;
     local[frontier_at(1)] = 1;
     remote[marker_at(0)] = a;
     local[marker_at(lane1)] = b;
-    require(recover_handoff(multi, {1, 2, 3}, {100, 1, 10}, 2, 1, 2) ==
+    require(recover_handoff(multi, {1, 2, 3}, clock, 2, 1, 2) ==
             std::vector<uint64_t>({1, 1}));
     require(local[frontier_at(0)] == 1 && remote[frontier_at(1)] == 1);
     require(local[marker_at(0)] == a && remote[marker_at(lane1)] == b);

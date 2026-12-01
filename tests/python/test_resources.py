@@ -4,15 +4,18 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
-from cluster import Topology
-from handoff_bottlenecks import fixed_lane_suites, lane_comparison_suites, resource_suites, write_client_subset
+from cluster import Remote, Topology
+from handoff_bottlenecks import (
+    exclusive_quick_suites, fixed_lane_suites, lane_comparison_suites, resource_suites, write_client_subset,
+)
 from plot_resources import collect_rows, export_replication_batches, measurement_window, resource_rates
 from resource_poll import PORT_COUNTERS, SECOND, cpu_stat, port_directory
-from run import cases, process_command, validate_fixed_handoff, validate_resource_modes
+from run import cases, process_command, run_case, validate_fixed_handoff, validate_resource_modes
 
 
 def sample_at(at, words, ticks):
@@ -32,6 +35,31 @@ def resource_record():
 
 
 class TestResourcePolling(unittest.TestCase):
+    def test_exclusive_comparison_matches_loads_and_only_launches_one_server(self):
+        topo = Topology.load(ROOT / "experiments/topologies/apt8.json")
+        variants = dict(exclusive_quick_suites(1, len(topo.clients)))
+        self.assertEqual(sum(len(list(cases(s))) for s in variants.values()), 18)
+        for name, suite in variants.items():
+            expected = [20, 80, 320, 640] if name.endswith("-uniform") else [20, 80]
+            self.assertEqual([4 * len(topo.clients) * n for n in suite["outstanding"]], expected)
+        suite = dict(variants["declock-cql-uniform"], name="declock-cql-uniform")
+        case = next(cases(suite))
+        remote = Remote(topo.ssh_user, dry_run=True)
+        with tempfile.TemporaryDirectory() as directory, patch("run.start_node") as launch:
+            result = run_case(remote, topo, suite, case, "/tmp/lock-test", Path(directory))
+        self.assertEqual(result["nodes"], [1, 4, 5, 6, 7, 8])
+        self.assertEqual(result["memory_node"], 1)
+        self.assertEqual(launch.call_count, 6)
+        command = launch.call_args.args[4]
+        self.assertEqual(command[0], "./build/lock_exclusive_bench")
+        self.assertIn("--workers=4", command)
+        self.assertIn("--outstanding=1", command)
+        self.assertIn("--warmup-seconds=1", command)
+        self.assertIn("--seconds=4", command)
+        self.assertNotIn("2@10.10.1.2", next(x for x in command if x.startswith("--peers=")))
+        with self.assertRaisesRegex(ValueError, "empty critical section"):
+            next(cases(dict(suite, critical_section_ops=1)))
+
     def test_resource_modes_pair_seed_and_rotate(self):
         [(name, suite)] = resource_suites(3, 1000, None, quick=True)
         self.assertEqual(name, "fixed-publication-16")

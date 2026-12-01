@@ -174,6 +174,20 @@ def retirement_quick_suites(repetitions: int, client_count: int):
                 outstanding=[load // (4 * client_count) for load in loads])
 
 
+def exclusive_quick_suites(repetitions: int, client_count: int):
+    variants = dict(lane_comparison_suites(repetitions, client_count, 1000, None))
+    handoff = variants["fixed-leader-markers-4l"]
+    fixed = dict(handoff["fixed_handoff"], batch_release_acks=True, retirement_helper=False)
+    handoff = dict(handoff, fixed_handoff=fixed)
+    exclusive = {k: v for k, v in handoff.items() if k not in ("fixed_handoff", "handoff_marker_batch")}
+    slots = 4 * client_count
+    for workload, loads in (("uniform", (slots, 80, 320, 640)), ("zipf_0.99", (slots, 80))):
+        workload_settings = dict(distributions=[workload], outstanding=[n // slots for n in loads])
+        yield f"fixed-handoff-{workload}", dict(handoff, **workload_settings)
+        for backend, label in (("declock", "declock-cql"), ("shiftlock", "shiftlock-rc-cas")):
+            yield f"{label}-{workload}", dict(exclusive, **workload_settings, backends=[backend], mu_lanes=1)
+
+
 def write_client_subset(path: Path, source: Path, count: int) -> None:
     topology = json.loads(source.read_text())
     topology["clients"] = topology["clients"][:count]
@@ -215,7 +229,7 @@ def main() -> int:
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--campaign",
                         choices=("bottlenecks", "peak", "recovery", "resources", "fixed-lanes", "lane-compare",
-                                 "retirement-quick"),
+                                 "retirement-quick", "exclusive-quick"),
                         default="bottlenecks", help="Choose the experiment sweep")
     parser.add_argument("--recovery-scenario",
                         choices=("none", "client", "follower", "leader", "client-then-leader",
@@ -243,13 +257,13 @@ def main() -> int:
         parser.error("--repetitions must be at least one")
     if (args.recovery_scenario or args.recovery_lanes or args.recovery_release_markers) and args.campaign != "recovery":
         parser.error("recovery options require --campaign recovery")
-    comparison = args.campaign in ("lane-compare", "retirement-quick")
+    comparison = args.campaign in ("lane-compare", "retirement-quick", "exclusive-quick")
     if args.compare_clients and not comparison:
-        parser.error("--compare-clients requires --campaign lane-compare or retirement-quick")
+        parser.error("--compare-clients requires a comparison campaign")
     resource_campaign = comparison or args.campaign in ("resources", "fixed-lanes")
     if args.resource_quick and args.campaign != "resources":
         parser.error("--resource-quick requires --campaign resources")
-    if (not resource_campaign or args.campaign == "retirement-quick") and (
+    if (not resource_campaign or args.campaign in ("retirement-quick", "exclusive-quick")) and (
             args.resource_poll_ms is not None or args.resource_cpu is not None):
         parser.error("polling options require --campaign resources, fixed-lanes, or lane-compare")
     topology_path = args.topology.resolve()
@@ -270,13 +284,15 @@ def main() -> int:
             if args.campaign == "fixed-lanes":
                 selected = fixed_lane_suites(args.repetitions, interval, args.resource_cpu)
             elif comparison:
-                compare_clients = args.compare_clients or (5 if args.campaign == "retirement-quick" else len(topo.clients))
+                compare_clients = args.compare_clients or (len(topo.clients) if args.campaign == "lane-compare" else 5)
                 if compare_clients not in (5, 10) or compare_clients > len(topo.clients):
                     parser.error("comparison campaigns require 5 or 10 available clients")
                 if topo.controller_node_id not in (*topo.replicas, *topo.clients[:compare_clients]):
                     parser.error("the selected topology must retain the controller")
                 if args.campaign == "retirement-quick":
                     selected = retirement_quick_suites(args.repetitions, compare_clients)
+                elif args.campaign == "exclusive-quick":
+                    selected = exclusive_quick_suites(args.repetitions, compare_clients)
                 else:
                     selected = lane_comparison_suites(args.repetitions, compare_clients, interval, args.resource_cpu)
             else:

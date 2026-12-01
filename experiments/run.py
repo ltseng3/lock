@@ -15,6 +15,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 
 from cluster import Remote, Topology
 from recovery_control import ClientCrashControl, FollowerCrashControl, RecoveryControl
@@ -23,12 +24,13 @@ from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "experiments/bootstrap_cloudlab.sh"
 RESOURCE_MODES = ("off", "poll", "profile")
+EXCLUSIVE_BACKENDS = {"declock": "declock_cql", "shiftlock": "shiftlock_rc_cas"}
 
 def sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 def cases(suite: dict):
-    allowed = {"cas", "mu", "handoff"}
+    allowed = {"cas", "mu", "handoff", *EXCLUSIVE_BACKENDS}
     if set(suite["backends"]) - allowed:
         raise ValueError("unknown backend")
     locks = suite["locks"]
@@ -46,6 +48,8 @@ def cases(suite: dict):
             raise ValueError("unsupported lock distribution")
         if workers < 1 or workers > 16 or workers * outstanding > 512:
             raise ValueError("logical workers * outstanding must be 1..512")
+        if backend in EXCLUSIVE_BACKENDS and (critical_section_ops or workers * outstanding > 256):
+            raise ValueError("exclusive baselines require an empty critical section and at most 256 slots per client")
         case = dict(backend=backend, distribution=distribution,
                     workers=workers, outstanding=outstanding, repeat=repeat,
                     locks=locks, critical_section_ops=critical_section_ops,
@@ -73,7 +77,7 @@ def validate_resource_modes(suite: dict) -> None:
             any(value is not None for key, value in (suite.get("fixed_handoff") or {}).items()
                 if key.endswith("_crash_ms"))):
         raise ValueError("resource experiments require steady-state trials with no other diagnostics")
-    if "profile" in modes and "cas" in suite["backends"]:
+    if "profile" in modes and set(suite["backends"]) - {"mu", "handoff"}:
         raise ValueError("leader profiling requires Mu or Handoff")
     interval = suite.get("resource_poll_ms", 1000)
     if (type(interval) is not int or not 250 <= interval <= 2000 or
@@ -146,6 +150,16 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     ]
     if smoke:
         return ["./build/lock_rdma_smoke", *common]
+    if case["backend"] in EXCLUSIVE_BACKENDS:
+        return ["./build/lock_exclusive_bench", arg("id", node.id), arg("peers", topo.peers_arg()),
+                arg("port", topo.tcp_port), arg("ib-port", topo.ib_port), arg("device", topo.device),
+                arg("memory-node", topo.replicas[0]), arg("backend", case["backend"]),
+                arg("workers", case["workers"]), arg("outstanding", case["outstanding"]),
+                arg("locks", case["locks"]), arg("distribution", case["distribution"]),
+                arg("warmup-seconds", suite["warmup_seconds"]), arg("seconds", suite["duration_seconds"]),
+                arg("timeout-seconds", suite["watchdog_seconds"]), arg("seed", suite["seed"] + case["repeat"]),
+                arg("memory-mib", suite.get("server_memory_mib", 512)),
+                arg("latency-sample-capacity", suite["latency_sample_capacity"])]
     if node.role == "client":
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
         if "latency_sample_capacity" in suite:
@@ -396,6 +410,13 @@ def follower_progress(clients: list[dict], kill_ns: int) -> dict:
 def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
              remote_dir: str, output_dir: pathlib.Path, smoke: bool = False) -> dict:
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
+    exclusive = not smoke and case["backend"] in EXCLUSIVE_BACKENDS
+    if exclusive:
+        # Keep the same clients and use the Handoff leader as the single
+        # memory server. Spare replicas do not run idle benchmark clients.
+        active = (*topo.replicas[:1], *topo.clients)
+        topo = replace(topo, replicas=topo.replicas[:1],
+                       nodes=tuple(node for node in topo.nodes if node.id in active))
     if fixed:
         # Every participant, including the future replacement, gets the same
         # epoch. Allow slack for clock offset at startup.
@@ -411,6 +432,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     result_dir.mkdir(parents=True, exist_ok=True)
     manifest = dict(case=case, name=name, valid=False, error=None,
                     nodes=[n.id for n in topo.nodes])
+    if exclusive:
+        manifest["memory_node"] = topo.replicas[0]
     if remote.dry_run:
         for node in topo.nodes:
             if case.get("resource_mode") == "poll":
@@ -478,6 +501,11 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     raise ValueError(f"invalid result identity from node {node_id}")
                 if record.get("measurement_seconds", 0) <= 0:
                     raise ValueError(f"invalid measurement duration from node {node_id}")
+                if exclusive and (record.get("implementation") != EXCLUSIVE_BACKENDS[case["backend"]] or
+                                  record.get("measurement_seconds") != suite["duration_seconds"] or
+                                  record.get("distribution") != case["distribution"] or
+                                  record.get("seed") != suite["seed"] + case["repeat"]):
+                    raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
                 if (record.get("latency_samples") != record["completed"] or
@@ -596,7 +624,7 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--only-backend", choices=("cas", "mu", "handoff"))
+    ap.add_argument("--only-backend", choices=("cas", "mu", "handoff", *EXCLUSIVE_BACKENDS))
     ap.add_argument("--max-trials", type=int)
     ap.add_argument("--keep-going", action="store_true",
                     help="Collect remaining trials if a trial fails")

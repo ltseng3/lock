@@ -220,6 +220,34 @@ python3 -u experiments/handoff_bottlenecks.py --campaign retirement-quick \
     --topology experiments/topologies/apt13.json --repetitions 1
 ```
 
+### Exclusive fast-path comparison
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign exclusive-quick \
+    --topology experiments/topologies/apt13.json --repetitions 1
+```
+
+This uses the first five clients, 1,000 locks, an empty critical section,
+four logical workers per client, one warmup second, and four measurement
+seconds per trial. All three implementations use the same key generator and
+seed derivation and count only pairs that start and finish within the window.
+The uniform loads are 20, 80, 320, and 640 outstanding requests. The
+Zipf 0.99 loads are 20 and 80.
+
+Fixed-deadline Handoff uses four lanes, leader-only release markers, frontier
+coalescing, and batched release ACKs. Its three replicas run on the allocated
+server nodes. The exclusive baselines from
+`bench/declock-shiftlock-fast-path` use node 1, the Handoff leader host, as
+their single memory node. DecLock uses the exclusive CQL path with a ring
+sized for the trial's outstanding requests. The ShiftLock variant uses
+standard CAS and RC peer handoff with an exclusive tail queue. These are
+steady-state measurements of the repo's available implementations.
+
+The bundle includes goodput and worst-client acquisition p99 plots,
+per-trial CSVs, manifests with active nodes, and raw logs. The baseline
+client logs also include memory-node verbs and peer notifications, whose
+counters cover warmup and drain as well as the measurement.
+
 The final `UPLOAD` line gives the archive path. Recovery archives contain
 plots, a trial CSV, manifests, and node and supervisor logs. Throughput plots
 use 10 ms bins aligned approximately across hosts. Promotion gaps use each

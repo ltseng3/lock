@@ -24,13 +24,17 @@ struct Settings {
     Protocol protocol;
     NodeId memory;
     size_t workers;
+    size_t outstanding;
     size_t locks;
+    seconds warmup;
     seconds duration;
     seconds timeout;
     std::string distribution;
     uint32_t distribution_id;
     uint64_t seed;
     uint64_t sample_capacity;
+
+    size_t slots() const { return workers * outstanding; }
 };
 
 uint64_t bounded(const Options& opt, const std::string& key,
@@ -59,6 +63,8 @@ Message ready_message(NodeId self, const Settings& settings) {
     ready.flags = static_cast<uint32_t>(settings.protocol);
     ready.position = settings.locks;
     ready.value = settings.workers;
+    ready.request = settings.outstanding;
+    ready.lock_id = settings.warmup.count();
     ready.deadline_ns = duration_cast<nanoseconds>(settings.duration).count();
     ready.lane = settings.distribution_id;
     ready.other = settings.seed;
@@ -84,7 +90,8 @@ void run_memory(rdma::Transport& net, const Settings& settings,
                 throw std::runtime_error("unexpected memory-node barrier message");
             if (expected == Kind::Ready &&
                 (m.flags != reference.flags || m.position != reference.position ||
-                 m.value != reference.value || m.deadline_ns != reference.deadline_ns ||
+                 m.value != reference.value || m.request != reference.request ||
+                 m.lock_id != reference.lock_id || m.deadline_ns != reference.deadline_ns ||
                  m.lane != reference.lane || m.other != reference.other))
                 throw std::runtime_error("exclusive benchmark options disagree across nodes");
             received[c.peer] = true;
@@ -95,7 +102,7 @@ void run_memory(rdma::Transport& net, const Settings& settings,
     receive_from_all(Kind::Ready, settings.timeout);
     for (const auto& peer : peers)
         if (is_client[peer.id]) net.send(peer.id, message(Kind::Start, net.self()));
-    receive_from_all(Kind::Stop, settings.duration + 2 * settings.timeout);
+    receive_from_all(Kind::Stop, settings.warmup + settings.duration + 2 * settings.timeout);
 
     constexpr WorkId done_id = 1;
     for (const auto& peer : peers)
@@ -122,12 +129,12 @@ void wait_from_memory(rdma::Transport& net, const Settings& settings, Kind expec
 
 template<Protocol protocol>
 void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
-    Client<protocol> engine(net, settings.memory, settings.workers, layout);
+    Client<protocol> engine(net, settings.memory, settings.slots(), layout);
     std::vector<LockPicker> pickers;
     pickers.reserve(settings.workers);
-    const uint64_t node_seed = settings.seed + (static_cast<uint64_t>(net.self()) << 32);
     for (size_t i = 0; i < settings.workers; ++i)
-        pickers.emplace_back(settings.locks, settings.distribution, node_seed + i);
+        pickers.emplace_back(settings.locks, settings.distribution,
+            settings.seed ^ (static_cast<uint64_t>(net.self()) << 32) ^ (i * 0x9e3779b97f4a7c15ULL));
     LatencySamples samples;
     samples.prepare(LatencySamples::capacity_for(settings.duration.count(),
                                                  settings.sample_capacity));
@@ -136,24 +143,29 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     net.send(settings.memory, ready_message(net.self(), settings));
     wait_from_memory(net, settings, Kind::Start);
 
-    const auto deadline = Clock::now() + settings.duration;
+    const auto measurement_start_unix_ns = duration_cast<nanoseconds>(
+        system_clock::now().time_since_epoch() + settings.warmup).count();
+    const auto begin = Clock::now() + settings.warmup;
+    const auto deadline = begin + settings.duration;
     const auto drain_deadline = deadline + settings.timeout;
-    const auto submit = [&](size_t worker) {
-        const auto id = pickers[worker].next();
-        engine.submit(worker, id, Clock::now());
+    const auto submit = [&](size_t slot) {
+        const auto id = pickers[slot / settings.outstanding].next();
+        engine.submit(slot, id, Clock::now());
     };
-    for (size_t worker = 0; worker < settings.workers; ++worker) submit(worker);
+    for (size_t slot = 0; slot < settings.slots(); ++slot) submit(slot);
 
-    size_t in_window = 0;
+    size_t total_completed = 0;
     uint32_t polls = 0;
     while (engine.active()) {
         net.poll_into(batch);
         for (const auto& c : batch) engine.handle(c);
         engine.drain_local();
         for (const auto& done : engine.finished()) {
-            samples.record(duration_cast<nanoseconds>(done.acquired - done.submitted).count(),
-                           duration_cast<nanoseconds>(done.released - done.submitted).count());
-            if (done.released < deadline) ++in_window;
+            // Match Handoff accounting: the entire pair must lie in the measurement window.
+            if (done.submitted >= begin && done.released <= deadline)
+                samples.record(duration_cast<nanoseconds>(done.acquired - done.submitted).count(),
+                               duration_cast<nanoseconds>(done.released - done.submitted).count());
+            ++total_completed;
             if (Clock::now() < deadline) submit(done.worker);
         }
         engine.clear_finished();
@@ -166,26 +178,30 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     wait_from_memory(net, settings, Kind::Stop);
     const auto latency = samples.summarize();
     const auto& ops = engine.counters();
-    std::cout << "RESULT backend=" << (protocol == Protocol::DecLock ? "declock" : "shiftlock_rc_cas")
-              << " node=" << net.self() << " workers=" << settings.workers
-              << " locks=" << settings.locks << " distribution=" << settings.distribution
-              << " seed=" << settings.seed << " seconds=" << settings.duration.count()
-              << " ring_slots=" << layout.ring
-              << " lock_bytes=" << layout.bytes_per_lock()
-              << " completed=" << samples.size() << " completed_in_window=" << in_window
-              << " ops_per_sec=" << static_cast<double>(in_window) / settings.duration.count()
-              << " acquire_p50_ns=" << latency.acquire.p50
-              << " acquire_p99_ns=" << latency.acquire.p99
-              << " acquire_p999_ns=" << latency.acquire.p999
-              << " pair_p50_ns=" << latency.total.p50
-              << " pair_p99_ns=" << latency.total.p99
-              << " pair_p999_ns=" << latency.total.p999
-              << " mn_faa=" << ops.faa << " mn_cas=" << ops.cas
-              << " mn_reads=" << ops.reads << " mn_writes=" << ops.writes
-              << " cas_enqueue_retries=" << ops.enqueue_retries
-              << " cas_clear_misses=" << ops.clear_misses
-              << " cql_refetches=" << ops.refetches << " peer_sends=" << ops.peer_sends
-              << " local_notifications=" << ops.local_notifications << '\n';
+    std::cout << "RESULT {\"backend\":\"" << (protocol == Protocol::DecLock ? "declock" : "shiftlock")
+              << "\",\"implementation\":\"" << (protocol == Protocol::DecLock ? "declock_cql" : "shiftlock_rc_cas")
+              << "\",\"node\":" << net.self() << ",\"workers\":" << settings.workers
+              << ",\"outstanding_per_worker\":" << settings.outstanding
+              << ",\"locks\":" << settings.locks << ",\"distribution\":\"" << settings.distribution
+              << "\",\"critical_section_ops\":0,\"handoff_gc\":0"
+              << ",\"seed\":" << settings.seed << ",\"measurement_seconds\":" << settings.duration.count()
+              << ",\"measurement_start_unix_ns\":" << measurement_start_unix_ns
+              << ",\"latency_sample_capacity\":" << samples.capacity()
+              << ",\"completed\":" << samples.size() << ",\"latency_samples\":" << samples.size()
+              << ",\"total_completed\":" << total_completed
+              << ",\"ring_slots\":" << layout.ring << ",\"lock_bytes\":" << layout.bytes_per_lock()
+              << ",\"acquire_p50_ns\":" << latency.acquire.p50
+              << ",\"acquire_p99_ns\":" << latency.acquire.p99
+              << ",\"acquire_p999_ns\":" << latency.acquire.p999
+              << ",\"total_p50_ns\":" << latency.total.p50
+              << ",\"total_p99_ns\":" << latency.total.p99
+              << ",\"total_p999_ns\":" << latency.total.p999
+              << ",\"mn_faa\":" << ops.faa << ",\"mn_cas\":" << ops.cas
+              << ",\"mn_reads\":" << ops.reads << ",\"mn_writes\":" << ops.writes
+              << ",\"cas_enqueue_retries\":" << ops.enqueue_retries
+              << ",\"cas_clear_misses\":" << ops.clear_misses
+              << ",\"cql_refetches\":" << ops.refetches << ",\"peer_sends\":" << ops.peer_sends
+              << ",\"local_notifications\":" << ops.local_notifications << '}' << std::endl;
 }
 
 } // namespace
@@ -206,12 +222,16 @@ int main(int argc, char** argv) {
             backend == "declock" ? Protocol::DecLock : Protocol::ShiftLock,
             static_cast<NodeId>(bounded(opt, "memory-node", 1, 1, 255)),
             static_cast<size_t>(bounded(opt, "workers", 1, 1, kMaxWorkers)),
+            static_cast<size_t>(bounded(opt, "outstanding", 1, 1, kMaxWorkers)),
             static_cast<size_t>(bounded(opt, "locks", 1, 1, 10000000)),
+            seconds(bounded(opt, "warmup-seconds", 0, 0, 3600)),
             seconds(bounded(opt, "seconds", 5, 1, 3600)),
             seconds(bounded(opt, "timeout-seconds", 30, 1, 3600)),
             distribution, distribution_id, opt.number("seed", 1),
             opt.number("latency-sample-capacity", 0)
         };
+        if (settings.slots() > kMaxWorkers)
+            throw std::invalid_argument("workers * outstanding exceeds the exclusive benchmark slot limit");
 
         rdma::Config cfg;
         cfg.self = static_cast<NodeId>(bounded(opt, "id", 0, 1, 255));
@@ -219,7 +239,7 @@ int main(int argc, char** argv) {
         cfg.tcp_port = static_cast<uint16_t>(bounded(opt, "port", 18515, 1, 65535));
         cfg.ib_port = static_cast<uint8_t>(bounded(opt, "ib-port", 1, 1, 255));
         cfg.device = opt.get("device", "");
-        cfg.receive_depth = static_cast<uint32_t>(std::max<size_t>(128, 2 * settings.workers));
+        cfg.receive_depth = static_cast<uint32_t>(std::max<size_t>(128, 2 * settings.slots()));
         const auto has_peer = [&](NodeId id) {
             return std::any_of(cfg.peers.begin(), cfg.peers.end(),
                                [=](const auto& peer) { return peer.id == id; });
@@ -227,7 +247,7 @@ int main(int argc, char** argv) {
         if (cfg.peers.size() < 2 || !has_peer(cfg.self) || !has_peer(settings.memory))
             throw std::invalid_argument("--peers must contain this node, memory and at least one client");
 
-        Layout layout(settings.protocol, settings.workers * (cfg.peers.size() - 1));
+        Layout layout(settings.protocol, settings.slots() * (cfg.peers.size() - 1));
         // The transport uses the final 16 MiB for local registered scratch.
         constexpr size_t scratch_bytes = 16ULL * 1024 * 1024;
         if (cfg.self == settings.memory) {
@@ -236,13 +256,14 @@ int main(int argc, char** argv) {
             if (layout.header(static_cast<LockId>(settings.locks)) >
                 cfg.memory_bytes - scratch_bytes)
                 throw std::invalid_argument("lock table does not fit: increase --memory-mib");
-        } else if (settings.workers * layout.bytes_per_lock() > scratch_bytes) {
+        } else if (settings.slots() * layout.bytes_per_lock() > scratch_bytes) {
             throw std::invalid_argument("queue prefetch buffers exceed registered client scratch");
         }
 
         const auto peers = cfg.peers;
         rdma::Transport net(std::move(cfg));
         net.connect();
+        std::cout << "READY node=" << net.self() << std::endl;
         if (net.self() == settings.memory) {
             run_memory(net, settings, peers);
         } else {
@@ -256,7 +277,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "lock_exclusive_bench: " << error.what() << '\n';
+        std::cerr << "ERROR lock_exclusive_bench: " << error.what() << '\n';
         return 1;
     }
 }

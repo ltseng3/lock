@@ -279,6 +279,61 @@ the measurement window and `local_pairs_total` including warmup and drain.
 For an A/B comparison, hold sharding, workload and RDMA settings fixed
 and compare caps of 1 and 4.
 
+#### DecLock local reader sharing
+
+Set `"local_read_percent"` to an integer from 0 to 100 in a DecLock-only
+suite with `"critical_section_ops": 1`. A direct launch uses
+`--backend=declock --local-read-percent=95 --local-cohort-max=4`. The
+percentage is the probability of drawing a reader for each request.
+Every request issues one signaled 8-byte READ or inline WRITE to the
+same protected value for that lock, on the lock's memory shard. The
+lock-only workloads above keep their empty critical sections when
+`local_read_percent` is omitted.
+
+Each client host has a FIFO per lock. The request at its head takes
+**exclusive** remote CQL ownership. A writer uses it alone. A reader
+seals a batch at the remote grant and also admits the consecutive
+readers at the front of the local FIFO, up to the cohort cap including
+the representative. The batch stops at the first writer. Later arrivals
+wait for a new CQL acquisition. Readers in a batch can have their data
+operations posted at the same time. Per-QP read/atomic depth limits how
+many can be in flight on the NIC.
+
+The host releases CQL only after every admitted data operation has
+completed. A writer behind the batch takes a fresh remote lock before
+posting its write. Readers on different hosts serialize through the
+same exclusive CQL queue. This mode uses healthy clients and memory
+nodes throughout the trial.
+
+A follower's pair completes at its data CQE. The representative's pair
+completes at the existing CQL release boundary. Goodput counts each pair
+once, inside the same measurement window. `local_pairs` counts measured
+follower reads that reused a remote grant. `protected_reads` and
+`protected_writes` include warmup and drain and are separate from the
+lock-protocol verb counters. Cap 1 is the A/B control with the same
+read/write workload and one remote acquisition per request.
+
+For a short CloudLab run with five clients, three memory shards, and
+80 outstanding requests:
+
+`bash
+mkdir -p results/local-read-sharing
+PYTHONPATH=experiments python3 - <<'PY'
+import json
+from pathlib import Path
+from handoff_bottlenecks import exclusive_quick_suites, write_client_subset
+
+out = Path("results/local-read-sharing")
+write_client_subset(out / "topology.json", Path("experiments/topologies/apt13.json"), 5)
+base = dict(exclusive_quick_suites(1, 5))["declock-cql-3mn-zipf_0.99"]
+suite = dict(base, name="declock-local-read-sharing", outstanding=[4],
+             local_read_percent=95, local_cohort_max=4, critical_section_ops=1)
+(out / "suite.json").write_text(json.dumps(suite) + "\n")
+PY
+python3 -u experiments/run.py --topology results/local-read-sharing/topology.json \
+    --suite results/local-read-sharing/suite.json
+`
+
 The bundle includes goodput and worst-client acquisition p99 plots,
 per-trial CSVs, manifests with active nodes, and raw logs. The baseline
 client logs also include memory-node verbs and peer notifications, whose

@@ -14,6 +14,7 @@
 namespace lock::exclusive {
 
 enum class Protocol { DecLock = 1, ShiftLock = 2 };
+enum class Access : uint8_t { Write, Read };
 
 using Clock = std::chrono::steady_clock;
 constexpr unsigned kWorkerBits = 8;
@@ -31,9 +32,12 @@ struct Layout {
     Protocol protocol;
     size_t ring;
     bool full_ring_prefetch;
+    bool protected_value;
 
-    Layout(Protocol selected, size_t max_pending, bool full_ring = false)
-        : protocol(selected), ring(0), full_ring_prefetch(full_ring) {
+    Layout(Protocol selected, size_t max_pending, bool full_ring = false,
+           bool with_protected_value = false)
+        : protocol(selected), ring(0), full_ring_prefetch(full_ring),
+          protected_value(with_protected_value) {
         if (!max_pending || max_pending > 254 * kMaxWorkers)
             throw std::invalid_argument("invalid number of benchmark workers");
         if (protocol == Protocol::DecLock) ring = std::bit_ceil(max_pending);
@@ -44,7 +48,10 @@ struct Layout {
         return full_ring_prefetch ? ring : 1;
     }
     size_t scratch_words() const { return 1 + release_read_words(); }
-    size_t bytes_per_lock() const { return (1 + ring) * sizeof(uint64_t); }
+    size_t bytes_per_lock() const { return (1 + ring + protected_value) * sizeof(uint64_t); }
+    size_t value_offset(size_t header_offset) const {
+        return header_offset + (1 + ring) * sizeof(uint64_t);
+    }
     size_t header(LockId id) const { return rdma::kLogOffset + id * bytes_per_lock(); }
     size_t index(uint64_t ticket) const { return ticket & (ring - 1); }
     size_t entry(LockId id, uint64_t ticket) const {
@@ -89,6 +96,7 @@ struct Counters {
     uint64_t read_bytes = 0;
     uint64_t enqueue_retries = 0, clear_misses = 0, refetches = 0;
     uint64_t peer_sends = 0, local_notifications = 0, local_pairs = 0;
+    uint64_t protected_reads = 0, protected_writes = 0;
 };
 
 struct Finished {
@@ -98,8 +106,11 @@ struct Finished {
     Clock::time_point submitted, acquired, released;
 };
 
-template<Protocol protocol, class Network = rdma::Transport, bool use_local_cohort = false>
+template<Protocol protocol, class Network = rdma::Transport, bool use_local_cohort = false,
+         bool use_local_sharing = false>
 class Client {
+    static_assert(!use_local_sharing || (use_local_cohort && protocol == Protocol::DecLock));
+
 public:
     Client(Network& net, const MemoryShards& memory, size_t workers, Layout layout,
            uint32_t retry_base_ns = 0, uint64_t seed = 1,
@@ -108,10 +119,12 @@ public:
           scratch_words_(layout.scratch_words()), workers_(workers),
           retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)),
           local_cohort_max_(local_cohort_max) {
-        if (!workers || workers > kMaxWorkers || layout.protocol != protocol)
+        if (!workers || workers > kMaxWorkers || layout.protocol != protocol ||
+            layout.protected_value != use_local_sharing)
             throw std::invalid_argument("invalid exclusive benchmark client layout");
         if constexpr (use_local_cohort) {
-            if (!lock_count || local_cohort_max <= 1 || local_cohort_max > kMaxLocalCohort)
+            const unsigned min_cap = use_local_sharing ? 1 : 2;
+            if (!lock_count || local_cohort_max < min_cap || local_cohort_max > kMaxLocalCohort)
                 throw std::invalid_argument("invalid local cohort size or lock count");
             local_queues_.resize(lock_count);
         }
@@ -122,10 +135,11 @@ public:
         if (retry_base_ns_) retries_.reserve(workers);
     }
 
-    void submit(size_t slot, LockId lock, Clock::time_point now) {
+    void submit(size_t slot, LockId lock, Clock::time_point now, Access access = Access::Write) {
         auto& w = workers_[slot];
         if (w.phase != Phase::Idle) throw std::logic_error("worker already has a request");
         w.lock = lock;
+        if constexpr (use_local_sharing) w.access = access;
         w.submitted = now;
         ++active_;
         if constexpr (use_local_cohort) {
@@ -155,6 +169,12 @@ public:
         const size_t slot = static_cast<size_t>(event.work_id - 1);
         if (event.peer != workers_[slot].memory)
             throw std::runtime_error("lock completion from the wrong memory shard");
+        if constexpr (use_local_sharing) {
+            if (workers_[slot].phase == Phase::Protected) {
+                complete_protected(slot, event.kind);
+                return;
+            }
+        }
         if constexpr (protocol == Protocol::DecLock)
             cql_completion(slot, event.kind);
         else
@@ -193,7 +213,7 @@ public:
 
 private:
     enum class Phase {
-        Idle, LocalWait, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
+        Idle, LocalWait, Protected, LocalDrain, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
         ShiftEnqueue, ShiftWaitGrant, ShiftClear, ShiftWaitSuccessor
     };
     struct Worker {
@@ -210,6 +230,7 @@ private:
         unsigned retry_step = 0;
         RequestId request = 0, successor = 0;
         uint16_t next_local = kNoSlot;
+        Access access = Access::Write;
     };
 
     static constexpr uint16_t kNoSlot = kMaxWorkers;
@@ -217,6 +238,7 @@ private:
         uint16_t owner = kNoSlot;
         uint16_t head = kNoSlot;
         uint16_t tail = kNoSlot;
+        uint16_t active_sections = 0;
     };
 
     struct Retry {
@@ -305,11 +327,70 @@ private:
         }
     }
 
-    void release(size_t slot) {
+    void post_protected(size_t slot, size_t offset) {
         auto& w = workers_[slot];
         w.acquired = Clock::now();
-        if constexpr (use_local_cohort) serve_local_waiters(w);
+        w.phase = Phase::Protected;
+        if (w.access == Access::Read) {
+            ++counters_.protected_reads;
+            net_.read_word(w.memory, result(slot), offset, work_id(slot));
+        } else {
+            ++counters_.protected_writes;
+            const uint64_t value = (static_cast<uint64_t>(self_) << 32) | work_id(slot);
+            net_.write_inline(w.memory, value, offset, work_id(slot));
+        }
+    }
 
+    void start_local_section(size_t slot) {
+        const auto& owner = workers_[slot];
+        auto& queue = local_queues_[owner.lock];
+        const auto offset = layout_.value_offset(owner.offset);
+        queue.active_sections = 1;
+        post_protected(slot, offset);
+        if (owner.access == Access::Write) return;
+
+        // Seal a batch of consecutive readers at the remote grant. Each has
+        // its own result buffer and the representative retains the CQL ticket.
+        while (queue.active_sections < local_cohort_max_ && queue.head != kNoSlot &&
+               workers_[queue.head].access == Access::Read) {
+            const auto reader = pop_local(queue);
+            workers_[reader].memory = owner.memory;
+            ++queue.active_sections;
+            post_protected(reader, offset);
+        }
+    }
+
+    void complete_protected(size_t slot, rdma::CompletionKind kind) {
+        const auto& w = workers_[slot];
+        const auto expected = w.access == Access::Read ? rdma::CompletionKind::Read
+                                                       : rdma::CompletionKind::Write;
+        if (kind != expected)
+            throw std::runtime_error("unexpected protected operation completion");
+        auto& queue = local_queues_[w.lock];
+        if (slot == queue.owner) {
+            // The representative cannot recycle its remote state while a
+            // shared reader is still using the protected value.
+            workers_[slot].phase = Phase::LocalDrain;
+        } else {
+            record_finished(slot, Clock::now(), true);
+            ++counters_.local_pairs;
+        }
+        if (--queue.active_sections == 0) release_remote(queue.owner);
+    }
+
+    void on_granted(size_t slot) {
+        if constexpr (use_local_sharing) {
+            start_local_section(slot);
+        } else {
+            auto& w = workers_[slot];
+            w.acquired = Clock::now();
+            if constexpr (use_local_cohort) serve_local_waiters(w);
+            release_remote(slot);
+        }
+    }
+
+    void release_remote(size_t slot) {
+        auto& w = workers_[slot];
         if constexpr (protocol == Protocol::DecLock) {
             w.phase = Phase::CqlDequeue;
             ++counters_.faa;
@@ -345,7 +426,7 @@ private:
                 throw std::runtime_error("CQL ring or ticket overflow");
             w.ticket = head + pending;
             if (!pending) {
-                release(slot);
+                on_granted(slot);
                 return;
             }
             w.phase = Phase::CqlPublish;
@@ -358,7 +439,7 @@ private:
         }
         case Phase::CqlPublish:
             if (kind != CompletionKind::Write) break;
-            if (w.grant_seen) release(slot);
+            if (w.grant_seen) on_granted(slot);
             else w.phase = Phase::CqlWaitGrant;
             return;
         case Phase::CqlDequeue: {
@@ -435,7 +516,7 @@ private:
                 ++counters_.enqueue_retries;
                 schedule_retry(slot);
             } else if (!old) {
-                release(slot);
+                on_granted(slot);
             } else {
                 w.phase = Phase::ShiftWaitGrant;
                 Message next = message(Kind::Next, self_, w.lock, old);
@@ -476,7 +557,7 @@ private:
             if (w.lock != msg.lock_id || w.ticket != msg.position || w.grant_seen)
                 throw std::runtime_error("CQL grant does not name the current request");
             if (w.phase == Phase::CqlPublish) w.grant_seen = true;
-            else if (w.phase == Phase::CqlWaitGrant) release(slot);
+            else if (w.phase == Phase::CqlWaitGrant) on_granted(slot);
             else throw std::runtime_error("CQL worker is not awaiting a grant");
         } else {
             const size_t slot = msg.request & kWorkerMask;
@@ -493,7 +574,7 @@ private:
                 if (w.phase == Phase::ShiftWaitSuccessor) shift_grant(slot);
             } else if (kind == Kind::Handoff && w.phase == Phase::ShiftWaitGrant &&
                        w.expected == msg.other) {
-                release(slot);
+                on_granted(slot);
             } else {
                 throw std::runtime_error("unexpected ShiftLock notification");
             }

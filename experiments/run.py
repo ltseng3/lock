@@ -34,6 +34,8 @@ def exclusive_tuning(suite: dict, backend: str) -> dict:
               "local_cohort_max": suite.get("local_cohort_max", 1)}
     if backend == "declock":
         tuning["cql_prefetch"] = suite.get("cql_prefetch", "successor")
+        if "local_read_percent" in suite:
+            tuning["local_read_percent"] = suite["local_read_percent"]
     if backend == "shiftlock":
         tuning["shift_retry_base_ns"] = suite.get("shift_retry_base_ns", 1000)
     return tuning
@@ -65,6 +67,13 @@ def cases(suite: dict):
         raise ValueError("locks must be an integer in 1..1000")
     if type(critical_section_ops) is not int or critical_section_ops not in (0, 1):
         raise ValueError("critical_section_ops must be 0 or 1")
+    local_sharing = "local_read_percent" in suite
+    if local_sharing:
+        percent = suite["local_read_percent"]
+        if type(percent) is not int or not 0 <= percent <= 100:
+            raise ValueError("local_read_percent must be an integer in 0..100")
+        if suite["backends"] != ["declock"] or critical_section_ops != 1:
+            raise ValueError("local_read_percent requires DecLock and critical_section_ops=1")
     for backend, distribution, workers, outstanding, repeat in itertools.product(
             suite["backends"], suite["distributions"], suite.get("workers", [1]),
             suite["outstanding"], range(suite["repetitions"])):
@@ -74,8 +83,11 @@ def cases(suite: dict):
             raise ValueError("unsupported lock distribution")
         if workers < 1 or workers > 16 or workers * outstanding > 512:
             raise ValueError("logical workers * outstanding must be 1..512")
-        if backend in EXCLUSIVE_BACKENDS and (critical_section_ops or workers * outstanding > 256):
-            raise ValueError("exclusive baselines require an empty critical section and at most 256 slots per client")
+        if backend in EXCLUSIVE_BACKENDS:
+            if workers * outstanding > 256:
+                raise ValueError("exclusive baselines support at most 256 slots per client")
+            if critical_section_ops and not local_sharing:
+                raise ValueError("exclusive baselines require an empty critical section unless using local_read_percent")
         case = dict(backend=backend, distribution=distribution,
                     workers=workers, outstanding=outstanding, repeat=repeat,
                     locks=locks, critical_section_ops=critical_section_ops,
@@ -552,6 +564,15 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         total_local > record["total_completed"] or
                         (suite.get("local_cohort_max", 1) == 1 and total_local != 0)):
                         raise ValueError(f"invalid local cohort accounting from node {node_id}")
+                    if "local_read_percent" in suite:
+                        reads = record.get("protected_reads")
+                        writes = record.get("protected_writes")
+                        if (type(reads) is not int or type(writes) is not int or
+                            not 0 <= total_local <= reads or writes < 0 or
+                            reads + writes != record["total_completed"] or
+                            (suite["local_read_percent"] == 0 and reads != 0) or
+                            (suite["local_read_percent"] == 100 and writes != 0)):
+                            raise ValueError(f"invalid protected-operation accounting from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
                 if (record.get("latency_samples") != record["completed"] or

@@ -52,6 +52,22 @@ class TestExperiment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "read_atomic_depth"):
             next(cases(dict(suite, read_atomic_depth=17)))
 
+    def test_dec_lock_local_reader_workload_requires_one_protected_operation(self):
+        suite = dict(self.suite, backends=["declock"], critical_section_ops=1, outstanding=[1],
+                     latency_sample_capacity=2000000, local_read_percent=95, local_cohort_max=4)
+        case = next(cases(suite))
+        for node_id in (1, 4):
+            command = process_command(self.topo, self.topo.by_id(node_id), suite, case)
+            self.assertIn("--local-read-percent=95", command)
+            self.assertIn("--local-cohort-max=4", command)
+        for changes in ({"backends": ["shiftlock"]}, {"critical_section_ops": 0},
+                        {"local_read_percent": 101}, {"local_read_percent": True}):
+            with self.assertRaisesRegex(ValueError, "local_read_percent"):
+                next(cases(dict(suite, **changes)))
+        all_writes = dict(suite, local_read_percent=0)
+        self.assertIn("--local-read-percent=0",
+                      process_command(self.topo, self.topo.by_id(1), all_writes, next(cases(all_writes))))
+
     def test_remote_timeout_reports_stage_and_command_output(self):
         node = self.topo.by_id(1)
         failure = subprocess.TimeoutExpired(["ssh"], 30, output=b"configure reached this step")

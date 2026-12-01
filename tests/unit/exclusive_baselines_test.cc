@@ -288,6 +288,118 @@ void local_cohort_releases_to_remote_waiter() {
            first.active() == 0 && second.active() == 0, "remote handoff did not drain");
 }
 
+void local_readers_hold_cql_until_last_completion() {
+    const MemoryShards shards({1, 2, 3});
+    const Layout layout(Protocol::DecLock, 4, false, true);
+    Fabric fabric(layout);
+    Network net{fabric, 4, {}};
+    Client<Protocol::DecLock, Network, true, true> client(net, shards, 4, layout, 0, 1, 3, 4);
+    constexpr LockId lock = 2;
+    const auto address = layout.value_offset(layout.header(0));
+    client.submit(0, lock, Clock::now(), Access::Read);
+    client.submit(1, lock, Clock::now(), Access::Read);
+    client.submit(2, lock, Clock::now(), Access::Write);
+    client.submit(3, lock, Clock::now(), Access::Read);
+    expect(fabric.work.size() == 1 && fabric.work.front().verb == Verb::Faa,
+           "local requests did not share one admission queue");
+    fabric.execute(4, Verb::Faa);
+    fabric.deliver(4, CompletionKind::FetchAdd, client);
+    expect(fabric.work.size() == 2, "a reader behind the writer entered the active batch");
+    for (const auto& w : fabric.work)
+        expect(w.verb == Verb::Read && w.to == 3 && w.offset == address,
+               "local readers did not share the sharded value");
+    fabric.execute(4, Verb::Read);
+    fabric.deliver(4, CompletionKind::Read, client);
+    expect(client.finished().empty() && !fabric.pending(4, Verb::Dequeue) &&
+           (fabric.at(layout.header(0), 3) & kRouteMask) == 1,
+           "representative released CQL while another reader was active");
+    fabric.execute(4, Verb::Read);
+    fabric.deliver(4, CompletionKind::Read, client);
+    expect(client.finished().size() == 1 && client.finished().front().worker == 1 &&
+           client.finished().front().local && !fabric.pending(4, Verb::Faa),
+           "writer started before the reader cohort released");
+    fabric.execute(4, Verb::Dequeue);
+    fabric.deliver(4, CompletionKind::Read, client);
+    expect(fabric.work.size() == 1 && fabric.work.front().id == 3,
+           "writer did not get the next remote acquisition");
+    fabric.execute(4, Verb::Faa);
+    fabric.deliver(4, CompletionKind::FetchAdd, client);
+    expect(fabric.work.size() == 1 && fabric.work.front().verb == Verb::Write,
+           "writer did not execute alone");
+    fabric.execute(4, Verb::Write);
+    fabric.deliver(4, CompletionKind::Write, client);
+    fabric.execute(4, Verb::Dequeue);
+    fabric.deliver(4, CompletionKind::Read, client);
+    fabric.execute(4, Verb::Faa);
+    fabric.deliver(4, CompletionKind::FetchAdd, client);
+    fabric.execute(4, Verb::Read);
+    expect(net.scratch[3 * layout.scratch_words()] == fabric.at(address, 3) &&
+           fabric.at(address, 3) != 0, "reader did not observe the preceding protected write");
+    fabric.deliver(4, CompletionKind::Read, client);
+    fabric.execute(4, Verb::Dequeue);
+    fabric.deliver(4, CompletionKind::Read, client);
+    const auto& counters = client.counters();
+    expect(!client.active() && client.finished().size() == 4 &&
+           counters.faa == 6 && counters.local_pairs == 1 &&
+           counters.protected_reads == 3 && counters.protected_writes == 1,
+           "mixed local workload did not drain or report exactly one completion per request");
+}
+
+void sealed_reader_batch_hands_off_to_remote_writer() {
+    const MemoryShards shards({1, 2, 3});
+    const Layout layout(Protocol::DecLock, 5, false, true);
+    Fabric fabric(layout);
+    Network local{fabric, 4, {}}, remote{fabric, 5, {}};
+    Client<Protocol::DecLock, Network, true, true> first(local, shards, 4, layout, 0, 1, 3, 2);
+    Client<Protocol::DecLock, Network, true, true> second(remote, shards, 1, layout, 0, 1, 3, 1);
+    for (size_t i = 0; i < 3; ++i)
+        first.submit(i, 2, Clock::now(), Access::Read);
+    second.submit(0, 2, Clock::now(), Access::Write);
+    fabric.execute(4, Verb::Faa);
+    fabric.execute(5, Verb::Faa);
+    fabric.deliver(5, CompletionKind::FetchAdd, second);
+    fabric.execute(5, Verb::Write); // Publish the writer's queue entry.
+    fabric.deliver(5, CompletionKind::Write, second);
+    fabric.deliver(4, CompletionKind::FetchAdd, first);
+    expect(fabric.work.size() == 2, "local batch exceeded its cap");
+    first.submit(3, 2, Clock::now(), Access::Read);
+    expect(fabric.work.size() == 2, "new reader joined a sealed batch");
+
+    fabric.execute(4, Verb::Read);
+    fabric.deliver(4, CompletionKind::Read, first);
+    expect(!fabric.pending(4, Verb::Dequeue) && !fabric.pending(4, Verb::Send) &&
+           !fabric.pending(5, Verb::Write), "remote writer advanced while a local reader was active");
+    fabric.execute(4, Verb::Read);
+    fabric.deliver(4, CompletionKind::Read, first);
+    fabric.execute(4, Verb::Dequeue);
+    fabric.deliver(4, CompletionKind::Read, first);
+    fabric.execute(4, Verb::Send);
+    fabric.deliver(5, CompletionKind::Receive, second);
+    expect(fabric.pending(5, Verb::Write), "remote writer did not get the lock after local readers drained");
+
+    fabric.execute(4, Verb::Faa);
+    fabric.deliver(4, CompletionKind::FetchAdd, first);
+    fabric.execute(4, Verb::Write); // Publish the next local batch's ticket.
+    fabric.deliver(4, CompletionKind::Write, first);
+    expect(!fabric.pending(4, Verb::Read), "new batch entered while remote writer held the lock");
+    fabric.execute(5, Verb::Write); // Complete the actual protected write.
+    fabric.deliver(5, CompletionKind::Write, second);
+    fabric.execute(5, Verb::Dequeue);
+    fabric.deliver(5, CompletionKind::Read, second);
+    fabric.execute(5, Verb::Send);
+    fabric.deliver(4, CompletionKind::Receive, first);
+    expect(fabric.work.size() == 2, "next local batch did not admit both remaining readers");
+    for (int i = 0; i < 2; ++i) {
+        fabric.execute(4, Verb::Read);
+        fabric.deliver(4, CompletionKind::Read, first);
+    }
+    fabric.execute(4, Verb::Dequeue);
+    fabric.deliver(4, CompletionKind::Read, first);
+    expect(!first.active() && !second.active() && first.finished().size() == 4 &&
+           second.finished().size() == 1 && first.counters().local_pairs == 2 &&
+           second.counters().protected_writes == 1, "cross-host exchange did not drain");
+}
+
 void uncontended_paths() {
     for (const bool full_ring : {false, true}) {
         Trial<Protocol::DecLock> cql(full_ring);
@@ -400,6 +512,8 @@ int main() {
     sharded_round_trips<Protocol::DecLock>();
     sharded_round_trips<Protocol::ShiftLock>();
     uncontended_paths();
+    local_readers_hold_cql_until_last_completion();
+    sealed_reader_batch_hands_off_to_remote_writer();
     local_cohort_bounds_and_reuses_remote_ownership<Protocol::DecLock>();
     local_cohort_bounds_and_reuses_remote_ownership<Protocol::ShiftLock>();
     local_cohort_releases_to_remote_waiter<Protocol::DecLock>();

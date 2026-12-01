@@ -8,6 +8,8 @@
 #include <charconv>
 #include <iostream>
 #include <limits>
+#include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -38,6 +40,7 @@ struct Settings {
     uint32_t retry_base_ns;
     uint8_t read_atomic_depth;
     unsigned local_cohort_max;
+    std::optional<unsigned> local_read_percent;
 
     size_t slots() const { return workers * outstanding; }
 };
@@ -95,6 +98,8 @@ Message ready_message(NodeId self, const Settings& settings) {
     ready.lock_id = settings.warmup.count();
     ready.deadline_ns = duration_cast<nanoseconds>(settings.duration).count();
     ready.lane = settings.distribution_id;
+    if (settings.local_read_percent)
+        ready.lane |= (*settings.local_read_percent + 1) << 8;
     ready.other = settings.seed;
     return ready;
 }
@@ -153,9 +158,9 @@ void wait_from_coordinator(rdma::Transport& net, NodeId coordinator, Kind expect
     }, [&] { return received; });
 }
 
-template<Protocol protocol, bool use_local_cohort>
+template<Protocol protocol, bool use_local_cohort, bool use_local_sharing = false>
 void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
-    Client<protocol, rdma::Transport, use_local_cohort> engine(
+    Client<protocol, rdma::Transport, use_local_cohort, use_local_sharing> engine(
         net, settings.memory, settings.slots(), layout, settings.retry_base_ns,
         settings.seed, settings.locks, settings.local_cohort_max);
     std::vector<LockPicker> pickers;
@@ -177,9 +182,17 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     const auto begin = Clock::now() + settings.warmup;
     const auto deadline = begin + settings.duration;
     const auto drain_deadline = deadline + settings.timeout;
+    std::minstd_rand access_rng(settings.seed ^ (uint64_t{net.self()} << 32) ^ 0x9e3779b97f4a7c15ULL);
+    std::uniform_int_distribution<unsigned> access_draw(0, 99);
     const auto submit = [&](size_t slot) {
         const auto id = pickers[slot / settings.outstanding].next();
-        engine.submit(slot, id, Clock::now());
+        if constexpr (use_local_sharing) {
+            const auto access = access_draw(access_rng) < *settings.local_read_percent
+                ? Access::Read : Access::Write;
+            engine.submit(slot, id, Clock::now(), access);
+        } else {
+            engine.submit(slot, id, Clock::now());
+        }
     };
     for (size_t slot = 0; slot < settings.slots(); ++slot) submit(slot);
 
@@ -218,7 +231,8 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
               << "\",\"node\":" << net.self() << ",\"workers\":" << settings.workers
               << ",\"outstanding_per_worker\":" << settings.outstanding
               << ",\"locks\":" << settings.locks << ",\"distribution\":\"" << settings.distribution
-              << "\",\"critical_section_ops\":0,\"handoff_gc\":0"
+              << "\",\"critical_section_ops\":" << static_cast<int>(use_local_sharing)
+              << ",\"handoff_gc\":0"
               << ",\"seed\":" << settings.seed << ",\"measurement_seconds\":" << settings.duration.count()
               << ",\"measurement_start_unix_ns\":" << measurement_start_unix_ns
               << ",\"latency_sample_capacity\":" << samples.capacity()
@@ -252,11 +266,23 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     std::cout << "],\"completed_by_shard\":[";
     for (size_t i = 0; i < nodes.size(); ++i)
         std::cout << (i ? "," : "") << pairs_by_memory[nodes[i]];
-    std::cout << "]}" << std::endl;
+    std::cout << ']';
+    if constexpr (use_local_sharing) {
+        std::cout << ",\"local_read_percent\":" << *settings.local_read_percent
+                  << ",\"protected_reads\":" << ops.protected_reads
+                  << ",\"protected_writes\":" << ops.protected_writes;
+    }
+    std::cout << '}' << std::endl;
 }
 
 template<Protocol protocol>
 void run_protocol(rdma::Transport& net, const Settings& settings, Layout layout) {
+    if constexpr (protocol == Protocol::DecLock) {
+        if (settings.local_read_percent) {
+            run_client<protocol, true, true>(net, settings, layout);
+            return;
+        }
+    }
     if (settings.local_cohort_max > 1)
         run_client<protocol, true>(net, settings, layout);
     else
@@ -284,6 +310,13 @@ int main(int argc, char** argv) {
             (backend != "shiftlock" && opt.has("shift-retry-base-ns")))
             throw std::invalid_argument("retry and prefetch options require their matching backend");
 
+        std::optional<unsigned> local_read_percent;
+        if (opt.has("local-read-percent")) {
+            if (backend != "declock")
+                throw std::invalid_argument("--local-read-percent requires DecLock");
+            local_read_percent = bounded(opt, "local-read-percent", 0, 0, 100);
+        }
+
         const Settings settings{
             backend == "declock" ? Protocol::DecLock : Protocol::ShiftLock,
             memory_shards(opt),
@@ -299,7 +332,8 @@ int main(int argc, char** argv) {
             static_cast<uint32_t>(bounded(opt, "shift-retry-base-ns",
                                          backend == "shiftlock" ? 1000 : 0, 0, 1000000)),
             static_cast<uint8_t>(bounded(opt, "read-atomic-depth", 1, 1, 16)),
-            static_cast<unsigned>(bounded(opt, "local-cohort-max", 1, 1, kMaxLocalCohort))
+            static_cast<unsigned>(bounded(opt, "local-cohort-max", 1, 1, kMaxLocalCohort)),
+            local_read_percent
         };
         if (settings.slots() > kMaxWorkers)
             throw std::invalid_argument("workers * outstanding exceeds the exclusive benchmark slot limit");
@@ -323,7 +357,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--peers must contain this node, all memory nodes and a client");
 
         const auto clients = cfg.peers.size() - memory.size();
-        Layout layout(settings.protocol, settings.slots() * clients, settings.full_ring_prefetch);
+        Layout layout(settings.protocol, settings.slots() * clients, settings.full_ring_prefetch,
+                      settings.local_read_percent.has_value());
         const auto table_end = [&](size_t shard) {
             return layout.header(static_cast<LockId>(settings.memory.lock_count(settings.locks, shard)));
         };

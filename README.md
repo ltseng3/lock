@@ -32,16 +32,19 @@ a fixed-deadline mode with three replicas and independent replication lanes.
    including the replacement. Direct launches require
    `--handoff-epoch-us` with that same value on every node.
    The epoch allows about 71 minutes of deadlines. Issuance stops before
-   an offset could wrap. `Pack fixed-deadline Handoff records into 12 bytes`
-   is the format change to revert for the old layout. Either format requires
-   a fresh run with the same build on every participant.
+   an offset could wrap. The packed layout uses 20 bytes per slot including
+   the release marker, down from 24 bytes.
 2. The leader writes a batch of records to each follower before publishing
    its end index with an ordered, signaled WRITE on the same queue pair.
    The leader counts its own copy and advances the committed prefix when a
-   follower's completion establishes a majority. The full batch can hold
-   16 acquisitions across two inline payload WRITEs. A 128-byte inline WRITE
-   fits ten complete records. Recovery trusts only the published prefix,
-   so a payload WRITE may end within a record.
+   follower's frontier completion establishes a majority. The lane can
+   coalesce up to twice the configured replication batch, at most 32
+   acquisitions across three inline payload WRITEs and one frontier WRITE.
+   A 128-byte inline WRITE fits ten complete records. A WRITE may end within
+   a record because recovery reads only through the ordered frontier. For a
+   partial group, the polling loop aims to wait at most 2 µs after noticing
+   the first ready request. It publishes earlier if the group fills or
+   publishing it would use the remaining commit-window slots.
 3. The leader sends `ORDER` to the requesting client and, in the push path,
    `NEXT` to its immediate predecessor on that key. `ORDER` establishes the
    predecessor. If one exists, the client waits for a matching `HANDOFF` or
@@ -62,6 +65,14 @@ The leader advances each key's resolved prefix as matching markers arrive.
 After `now - clock_error >= deadline`, it may create a marker for an expired
 request. It sends a fallback grant only after all earlier acquisitions on the
 key have resolved. The push policy gives a direct handoff a short grace period.
+
+To compare with the old publication cadence, set
+`"frontier_coalescing": false` within the suite's `fixed_handoff` object
+or pass `--handoff-frontier-coalescing=0` to each replica on direct launches.
+This flushes each configured batch immediately. To restore the old 16-byte
+format, revert `Coalesce fixed Handoff publications behind one frontier`
+before `Pack fixed-deadline Handoff records into 12 bytes`. Start a fresh
+run with the same build on every participant after changing the format.
 
 ### Failure handling
 
@@ -175,8 +186,9 @@ or `--compare-clients 10` to run a matched comparison on the same replicas.
 Both groups sweep 80, 320, 640, and 1,280 outstanding requests with uniform
 and Zipf 0.99 workloads. They compare legacy push, fixed-deadline push, and
 fixed-deadline push with leader-only release markers at two and four lanes.
-The sweep also tries legacy retirement GC with its 512-entry window and an
-eight-record publication limit for leader-only markers at four lanes.
+The sweep also tries legacy retirement GC with its 512-entry window and a
+configured batch of eight records for leader-only markers at four lanes
+(up to 16 records per frontier with coalescing).
 Goodput and p99 plots use the uninstrumented trials. Separate four-lane
 diagnostic trials at 640 outstanding collect CPU, network, and batch data.
 Use `--recovery-release-markers leader` with the recovery campaign to

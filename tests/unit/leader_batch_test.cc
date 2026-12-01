@@ -223,21 +223,44 @@ void test_fixed_lane_publication() {
     require(log.next_committed()->global_slot == layout.global_slot(3));
 }
 
-void test_stalled_follower_isolation(rdma::Transport& net) {
+void test_coalesced_frontier(rdma::Transport& net) {
+    writes.clear();
+    constexpr size_t count = MuCompactLog::max_publication;
+    MuCompactLog log(net, {1, 2, 3}, count, 128, 0, 1, compact_deadline, 0, 0, count);
+    std::array<Message, count> records;
+    for (size_t i = 0; i < count; ++i) {
+        records[i] = acquire(i + 1);
+        records[i].deadline_ns = 5'000'000;
+    }
+    log.append_batch(records);
+    require(writes.size() == 4 && log.available() == 0);
+    for (size_t i = 0; i < writes.size(); i += 2) {
+        require(writes[i].records.size() == 3 * rdma::kInlineWriteBytes);
+        require(writes[i + 1].end == count && writes[i + 1].peer == writes[i].peer);
+    }
+    rejected([&] { log.on_write_complete(2, count / 2); });
+    require(!log.next_committed());
+    log.on_write_complete(2, count);
+    for (const auto& record : records)
+        require(log.next_committed()->command.request == record.request);
+    require(!log.next_committed());
+}
+
+void test_stalled_follower_isolation(rdma::Transport& net, size_t publication_limit, uint64_t credits) {
     quarantined.clear();
-    MuCompactLog log(net, {1, 2, 3}, 256, 512, 0, 1, compact_deadline);
+    MuCompactLog log(net, {1, 2, 3}, 256, 512, 0, 1, compact_deadline, 0, 0, publication_limit);
     auto append = [&](uint64_t index) {
         auto item = acquire(index);
         item.deadline_ns = 5'000'000;
         log.append_batch({&item, 1});
     };
-    for (uint64_t end = 1; end <= 256; ++end) append(end);
+    for (uint64_t end = 1; end <= credits; ++end) append(end);
     const auto start = MuCompactLog::Clock::time_point{};
     const auto timeout = MuCompactLog::follower_stall_timeout;
     // Exclusion is impossible while the surviving follower has no published copy.
     require(!log.isolate_stalled_follower(start));
     require(!log.isolate_stalled_follower(start + 2 * timeout));
-    for (uint64_t end = 1; end <= 256; ++end) {
+    for (uint64_t end = 1; end <= credits; ++end) {
         log.on_write_complete(3, end);
         require(log.next_committed().has_value());
     }
@@ -246,8 +269,8 @@ void test_stalled_follower_isolation(rdma::Transport& net) {
 
     // A late CQE is progress and resets the grace period.
     log.on_write_complete(2, 1);
-    append(257);
-    log.on_write_complete(3, 257);
+    append(credits + 1);
+    log.on_write_complete(3, credits + 1);
     require(log.next_committed().has_value());
     const auto rearmed = armed + timeout;
     require(!log.isolate_stalled_follower(rearmed));
@@ -256,10 +279,10 @@ void test_stalled_follower_isolation(rdma::Transport& net) {
     require(quarantined == std::vector<std::pair<NodeId, size_t>>({{2, 0}}));
     require(log.available() > 0);
     const auto previous = writes.size();
-    append(258);
+    append(credits + 2);
     require(writes.size() == previous + 2 && writes.back().peer == 3);
     require(!log.next_committed());
-    log.on_write_complete(3, 258);
+    log.on_write_complete(3, credits + 2);
     require(log.next_committed().has_value());
     rejected([&] { log.on_peer_failed(3); });
 }
@@ -349,7 +372,9 @@ int main() {
     test_log(net);
     test_compact_deadline();
     test_fixed_deadline_log(net);
-    test_stalled_follower_isolation(net);
+    test_coalesced_frontier(net);
+    test_stalled_follower_isolation(net, 16, 256);
+    test_stalled_follower_isolation(net, 32, 248);
     test_fixed_lane_publication();
     test_expired_middle_request();
     test_gc_responses(net);

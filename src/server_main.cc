@@ -69,6 +69,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("invalid leader batch size");
         const auto deadline = lock::handoff_deadline_options(opt);
         const bool fixed = deadline.enabled();
+        const auto coalesce_frontiers = opt.number("handoff-frontier-coalescing", fixed ? 1 : 0);
+        if (coalesce_frontiers > 1 || (coalesce_frontiers && !fixed))
+            throw std::invalid_argument("handoff-frontier-coalescing requires fixed Handoff and 0 or 1");
         const bool leader = cfg.self == replicas.front();
         if (fixed) {
             if (backend != lock::Backend::Handoff || replicas.size() != 3 ||
@@ -105,7 +108,8 @@ int main(int argc, char** argv) {
                                              lock_count, opt.number("prepared-window", 8),
                                              handoff_inflight_window,
                                              profile_requested, mu_lanes, replication_batch,
-                                             cfg.communication_batch, gc != 0, deadline, fixed && !leader, recovered);
+                                             cfg.communication_batch, gc != 0, deadline, fixed && !leader, recovered,
+                                             coalesce_frontiers != 0);
             } else {
                 // Follower NICs accept one-sided header WRITEs autonomously.
                 // No application-side polling in the measured path.

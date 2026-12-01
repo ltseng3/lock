@@ -17,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -62,13 +63,15 @@ void replication_loop(Shared& s, rdma::Transport& net,
                       size_t lock_count, size_t prepared_window,
                       size_t window, bool profile,
                       size_t lane, size_t lane_count, size_t replication_batch, bool gc,
-                      HandoffDeadline deadline, bool promoted, uint64_t recovered) {
+                      HandoffDeadline deadline, bool promoted, uint64_t recovered, bool coalesce_frontiers) {
     pthread_setname_np(pthread_self(), ("lock-repl-" + std::to_string(lane)).c_str());
     try {
         const bool fixed = deadline.enabled();
+        const bool coalesce = fixed && coalesce_frontiers;
+        const size_t publication_limit = coalesce ? 2 * replication_batch : replication_batch;
         const size_t capacity = handoff_log_capacity(net.memory_bytes(), fixed, lane_count);
         MuCompactLog log(net, replicas, window, capacity, lane, lane_count,
-                         deadline, recovered, promoted ? replicas.front() : 0);
+                         deadline, recovered, promoted ? replicas.front() : 0, publication_limit);
         HandoffState state(lock_count, prepared_window, gc, deadline);
         std::deque<Message> append_pending;
         std::vector<rdma::Completion> cqes;
@@ -121,7 +124,9 @@ void replication_loop(Shared& s, rdma::Transport& net,
         // and check only the relevant lock before assigning a successor.
         constexpr auto kRetirementScanPeriod = std::chrono::microseconds(32);
         auto next_retirement_scan = Clock::now() + kRetirementScanPeriod;
-        std::array<Message, MuCompactLog::max_batch> batch;
+        std::array<Message, MuCompactLog::max_publication> batch;
+        constexpr auto kFrontierFlushDelay = std::chrono::microseconds(2);
+        std::optional<Clock::time_point> flush_at;
         while (!s.stopped.load(std::memory_order_acquire)) {
             net.poll_replication_into(cqes, 64, lane);
             for (const auto& c : cqes) {
@@ -188,10 +193,16 @@ void replication_loop(Shared& s, rdma::Transport& net,
 
             max_pending = std::max(max_pending, append_pending.size() +
                                                  s.requests.size());
+            // Contiguous payload writes share one frontier. Start the timer
+            // at the first ready request, even when short of SQ credit.
+            // A full publication or commit window bypasses the timer.
+            if (coalesce && !append_pending.empty() && !flush_at)
+                flush_at = Clock::now() + kFrontierFlushDelay;
             while (!append_pending.empty()) {
-                const size_t count = std::min({log.available(), replication_batch,
-                                               append_pending.size()});
+                const size_t available = log.available();
+                const size_t count = std::min(available, append_pending.size());
                 if (!count) break;
+                if (flush_at && count < available && Clock::now() < *flush_at) break;
                 for (size_t i = 0; i < count; ++i) {
                     batch[i] = append_pending.front();
                     append_pending.pop_front();
@@ -202,8 +213,10 @@ void replication_loop(Shared& s, rdma::Transport& net,
                     published_entries += count;
                 }
             }
+            if (append_pending.empty()) flush_at.reset();
             for (auto& copy : copies) {
-                while (!copy.pending.empty() && copy.inflight < 32 && !net.replication_peer_failed(copy.peer, lane)) {
+                while (!copy.pending.empty() && copy.inflight < MuCompactLog::expiry_write_credits &&
+                       !net.replication_peer_failed(copy.peer, lane)) {
                     const auto [slot, id] = copy.pending.front();
                     try {
                         net.write_inline(copy.peer, id,
@@ -346,7 +359,7 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
                         size_t inflight_window, bool profile,
                         size_t lane_count, size_t replication_batch,
                         size_t communication_batch, bool gc, HandoffDeadline deadline,
-                        bool promoted, const std::vector<uint64_t>& recovered) {
+                        bool promoted, const std::vector<uint64_t>& recovered, bool coalesce_frontiers) {
     if (promoted && recovered.size() != lane_count)
         throw std::invalid_argument("missing recovered lane prefixes");
     if (!replication_batch || replication_batch > MuCompactLog::max_batch ||
@@ -385,7 +398,7 @@ void run_handoff_leader(rdma::Transport& net, NodeId self,
         workers.emplace_back([&, shard, lane] {
             replication_loop(*shard, net, replicas, lock_count, prepared_window,
                              inflight_window, profile, lane, lane_count, replication_batch, gc,
-                             deadline, promoted, promoted ? recovered[lane] : 0);
+                             deadline, promoted, promoted ? recovered[lane] : 0, coalesce_frontiers);
         });
     }
     for (size_t lane = 1; lane < lane_count; ++lane) {

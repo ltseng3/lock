@@ -83,6 +83,15 @@ class TestResourcePolling(unittest.TestCase):
             bad = dict(suite, fixed_handoff=dict(suite["fixed_handoff"], release_markers="typo"))
             with self.assertRaisesRegex(ValueError, "release_markers"):
                 validate_fixed_handoff(topo, bad)
+            ungrouped = dict(suite, fixed_handoff=dict(suite["fixed_handoff"], frontier_coalescing=False))
+            validate_fixed_handoff(topo, ungrouped)
+            case = dict(next(cases(ungrouped)), handoff_epoch_us=123456789)
+            server_args = process_command(topo, server, ungrouped, case)
+            client_args = process_command(topo, client, ungrouped, case)
+            self.assertIn("--handoff-frontier-coalescing=0", server_args)
+            self.assertNotIn("--handoff-frontier-coalescing=0", client_args)
+            self.assertIn("--handoff-epoch-us=123456789", server_args)
+            self.assertIn("--handoff-epoch-us=123456789", client_args)
 
     def test_proc_stat_handles_parentheses_in_name(self):
         with tempfile.TemporaryDirectory() as directory:

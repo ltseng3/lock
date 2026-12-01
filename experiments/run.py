@@ -113,6 +113,8 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("fixed Handoff policy must be push or leader")
     if config.get("release_markers", "all") not in ("all", "leader"):
         raise ValueError("fixed Handoff release_markers must be all or leader")
+    if type(config.get("frontier_coalescing", True)) is not bool:
+        raise ValueError("fixed Handoff frontier_coalescing must be a boolean")
     for key in ("leader_crash_ms", "client_crash_ms", "follower_crash_ms"):
         delay = config.get(key)
         if delay is not None and (type(delay) is not int or
@@ -169,6 +171,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         for key in ("lease_us", "clock_error_us", "work_bound_us"):
             common.append(arg("handoff-" + key.replace("_", "-"), fixed[key]))
         common.append(arg("handoff-leader-mediated", int(fixed.get("policy") == "leader")))
+        if node.role == "replica":
+            common.append(arg("handoff-frontier-coalescing", int(fixed.get("frontier_coalescing", True))))
         if node.role == "client":
             common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
             common.append(arg("handoff-release-markers", fixed.get("release_markers", "all")))

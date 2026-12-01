@@ -11,7 +11,8 @@
 namespace lock {
 // RC replication progress for one lane. A prefix is exclusive:
 // prefix=N means all local slots [0,N) have completed on that follower.
-// Every posted batch is signaled; a CQE identifies the end of that batch.
+// Each publication has a signaled tail; its CQE identifies the end of the
+// whole publication even when it spans several payload writes.
 // No state here is durable election/recovery metadata.
 class ReplicationProgress {
 public:

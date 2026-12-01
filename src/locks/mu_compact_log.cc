@@ -7,9 +7,17 @@
 
 namespace lock {
 namespace {
-// Each deadline batch uses at most three WRs. Reserve space on the
-// follower SQ for the leader's independent expiration marker WRs.
-constexpr size_t kDeadlineBatchCredits = 256;
+size_t deadline_publication_credits(size_t records) {
+    static_assert(MuCompactLog::max_publication * kHandoffDeadlineRecordBytes <=
+                  rdma::kMaxPublicationPayloadWrites * rdma::kInlineWriteBytes);
+    if (!records || records > MuCompactLog::max_publication)
+        throw std::invalid_argument("invalid fixed Handoff publication size");
+    const size_t payload_writes = (records * kHandoffDeadlineRecordBytes + rdma::kInlineWriteBytes - 1) /
+                                  rdma::kInlineWriteBytes;
+    // Budget for the worst case even if a follower stops completing writes.
+    const size_t queue_budget = rdma::kSendQueueDepth - MuCompactLog::expiry_write_credits;
+    return std::min<size_t>(256, queue_budget / (payload_writes + 1));
+}
 
 size_t log_capacity(size_t memory, size_t limit) {
     constexpr size_t reserve = 16ULL * 1024 * 1024;
@@ -35,15 +43,18 @@ std::vector<NodeId> follower_ids(NodeId self, std::vector<NodeId> replicas) {
 MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
                            size_t window, size_t capacity_limit,
                            size_t lane, size_t lane_count, HandoffDeadline deadline,
-                           uint64_t recovered, NodeId old_leader)
+                           uint64_t recovered, NodeId old_leader, size_t publication_limit)
     : net_(net), followers_(follower_ids(net.self(), std::move(replicas))),
       ring_(window), layout_(log_capacity(net.memory_bytes(), capacity_limit),
                             lane, lane_count),
-      progress_(followers_.size(), recovered, deadline.enabled() ? kDeadlineBatchCredits :
-                ReplicationProgress::max_outstanding_batches), lane_(lane), lane_count_(lane_count), applied_(recovered),
+      progress_(followers_.size(), recovered, deadline.enabled() ? deadline_publication_credits(publication_limit) :
+                ReplicationProgress::max_outstanding_batches), lane_(lane), lane_count_(lane_count),
+      publication_limit_(publication_limit), applied_(recovered),
       deadline_(deadline), failed_(followers_.size(), false) {
     if (deadline_.enabled() && (window > 256 || followers_.size() != 2 || !deadline_.epoch_ns))
-        throw std::invalid_argument("deadline replication requires three replicas and a window <= 256");
+        throw std::invalid_argument("deadline replication requires three replicas, an epoch and a window <= 256");
+    if (!deadline_.enabled() && (!publication_limit || publication_limit > max_batch))
+        throw std::invalid_argument("invalid legacy replication batch size");
     if (recovered > layout_.capacity())
         throw std::out_of_range("recovered prefix exceeds log capacity");
     if (old_leader) on_peer_failed(old_leader);
@@ -58,7 +69,7 @@ MuCompactLog::MuCompactLog(rdma::Transport& net, std::vector<NodeId> replicas,
 
 size_t MuCompactLog::available() const {
     if (!progress_.can_post()) return 0;
-    return std::min(max_batch, ring_.size() - inflight());
+    return std::min(publication_limit_, ring_.size() - inflight());
 }
 
 void MuCompactLog::append_batch(std::span<const Message> mutations) {
@@ -72,7 +83,7 @@ void MuCompactLog::append_batch(std::span<const Message> mutations) {
     const size_t stride = fixed ? kHandoffDeadlineRecordBytes : sizeof(uint64_t);
     const size_t offset = rdma::kLogOffset + first * stride;
     std::array<uint64_t, max_batch> words;
-    std::array<std::byte, max_batch * kHandoffDeadlineRecordBytes> records;
+    std::array<std::byte, max_publication * kHandoffDeadlineRecordBytes> records;
     for (size_t i = 0; i < mutations.size(); ++i) {
         const auto& command = mutations[i];
         if (fixed) pack_handoff_record(records.data() + i * stride, command, deadline_);

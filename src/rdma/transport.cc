@@ -22,7 +22,6 @@ namespace lock::rdma {
 namespace {
 constexpr uint32_t kMagic = 0x52444d41;
 constexpr uint64_t kTokenMask = (1ULL << 48) - 1;
-constexpr uint32_t kMaxSend = 1024;
 struct Bootstrap {
     uint32_t magic, version, node, qpn;
     uint32_t psn, rkey, lid, reserved;
@@ -264,13 +263,13 @@ struct Transport::Impl {
             attr.send_cq = base_cq;
             attr.recv_cq = base_cq;
             attr.qp_type = IBV_QPT_RC;
-            attr.cap.max_send_wr = kMaxSend;
+            attr.cap.max_send_wr = kSendQueueDepth;
             attr.cap.max_recv_wr = cfg.receive_depth;
             attr.cap.max_send_sge = 1; attr.cap.max_recv_sge = 1;
             attr.cap.max_inline_data = kInlineWriteBytes;
             conn.qp = ibv_create_qp(pd, &attr);
             check(conn.qp != nullptr, "ibv_create_qp");
-            if (attr.cap.max_inline_data < kInlineWriteBytes || attr.cap.max_send_wr < kMaxSend)
+            if (attr.cap.max_inline_data < kInlineWriteBytes || attr.cap.max_send_wr < kSendQueueDepth)
                 throw std::runtime_error("QP lacks requested inline or send capacity");
             conn.psn = static_cast<uint32_t>((0x2345 + cfg.self * 7919 + peer.id * 131) & 0xffffff);
             ibv_qp_attr init{};
@@ -297,7 +296,7 @@ struct Transport::Impl {
                     extra.qp = ibv_create_qp(pd, &extra_attr);
                     check(extra.qp != nullptr, "ibv_create_qp extra lane");
                     if (extra_attr.cap.max_inline_data < kInlineWriteBytes ||
-                        extra_attr.cap.max_send_wr < kMaxSend)
+                        extra_attr.cap.max_send_wr < kSendQueueDepth)
                         throw std::runtime_error("extra QP lacks inline or send capacity");
                     extra.psn = static_cast<uint32_t>((0x2345 + cfg.self * 7919 +
                                   peer.id * 131 + lane * 251) & 0xffffff);
@@ -722,7 +721,8 @@ void Transport::write_published_records(NodeId peer, std::span<const std::byte> 
     auto& x = *impl_;
     auto& c = x.conn(peer);
     x.require_peer(c);
-    if (records.empty() || records.size() > 2 * kInlineWriteBytes || !end || frontier_offset % 8)
+    if (records.empty() || records.size() > kMaxPublicationPayloadWrites * kInlineWriteBytes ||
+        !end || frontier_offset % 8)
         throw std::invalid_argument("invalid deadline replication batch");
     x.verify_remote(peer, offset, records.size());
     x.verify_remote(peer, frontier_offset, sizeof(end));
@@ -732,8 +732,8 @@ void Transport::write_published_records(NodeId peer, std::span<const std::byte> 
     auto* qp = lane ? c.extra_qps[lane - 1].qp : c.qp;
 
     const size_t payload_writes = (records.size() + kInlineWriteBytes - 1) / kInlineWriteBytes;
-    ibv_sge sges[3]{};
-    ibv_send_wr wrs[3]{}, *bad = nullptr;
+    ibv_sge sges[kMaxPublicationPayloadWrites + 1]{};
+    ibv_send_wr wrs[kMaxPublicationPayloadWrites + 1]{}, *bad = nullptr;
     for (size_t i = 0; i <= payload_writes; ++i) {
         const bool frontier = i == payload_writes;
         auto& sge = sges[i];

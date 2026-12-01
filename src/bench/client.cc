@@ -4,6 +4,7 @@
 #include "lock/locks/replicated_log.h"
 #include "lock/locks/handoff_layout.h"
 #include "lock/locks/lane_layout.h"
+#include "lock/locks/mu_encoding.h"
 #include "lock/locks/retirement_gc.h"
 #include <cstddef>
 #include <chrono>
@@ -12,8 +13,22 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 namespace lock {
 namespace {
+constexpr size_t kMaxBenchmarkLocks = 10'000;
+constexpr size_t kMinReplicaCount = 3;
+constexpr size_t kMaxFlagsPerShard = (kMaxBenchmarkLocks + kMinReplicaCount - 1) / kMinReplicaCount;
+static_assert(rdma::kFlagOffset + kMaxFlagsPerShard * sizeof(uint64_t) <= rdma::kDataOffset);
+static_assert(rdma::kDataOffset + kMaxBenchmarkLocks * sizeof(uint64_t) <= rdma::kReceiveOffset);
+static_assert(kMaxBenchmarkLocks - 1 <= kMuMaxLockId);
+
+std::pair<NodeId, size_t> cas_location(const std::vector<NodeId>& nodes, LockId key) {
+    // Both acquire and unlock use a dense flag slot on the key's home node.
+    const size_t shards = nodes.size();
+    return {nodes[key % shards], rdma::kFlagOffset + (key / shards) * sizeof(uint64_t)};
+}
+
 uint64_t nanos(std::chrono::steady_clock::duration d) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
 }
@@ -26,6 +41,8 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         throw std::invalid_argument("workers * outstanding must be 1..512");
     if (cfg_.critical_section_ops > 1)
         throw std::invalid_argument("critical-section-ops must be 0 or 1");
+    if (!cfg_.lock_count || cfg_.lock_count > kMaxBenchmarkLocks)
+        throw std::invalid_argument("locks must be 1..10000");
     if (cfg_.critical_section_ops == 0) empty_sections_.reserve(ops_.size());
     pickers_.reserve(cfg_.workers);
     for (size_t worker = 0; worker < cfg_.workers; ++worker) {
@@ -33,13 +50,12 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
             cfg_.seed ^ (static_cast<uint64_t>(cfg_.self) << 32) ^
             (worker * 0x9e3779b97f4a7c15ULL));
     }
-    if (cfg_.replicas.size() != 3 && cfg_.replicas.size() != 5)
+    if (cfg_.replicas.size() != kMinReplicaCount && cfg_.replicas.size() != 5)
         throw std::invalid_argument("three or five replicas required");
     if (cfg_.mu_lanes == 0 || cfg_.mu_lanes > 8)
         throw std::invalid_argument("invalid client Mu lane count");
-    if (cfg_.outstanding == 0 || cfg_.outstanding > 512 || cfg_.lock_count == 0 ||
-        cfg_.lock_count > 1000)
-        throw std::invalid_argument("invalid client window or lock count");
+    if (cfg_.outstanding == 0 || cfg_.outstanding > 512)
+        throw std::invalid_argument("invalid client window");
     cfg_.deadline.validate();
     if ((cfg_.recovery_trace || cfg_.batch_release_acks) && !cfg_.deadline.enabled())
         throw std::invalid_argument("recovery traces and release ACK batching require fixed-deadline Handoff");
@@ -83,9 +99,8 @@ WorkId ClientEngine::track(size_t slot, Purpose purpose) {
 void ClientEngine::post_cas(size_t slot) {
     auto& op = ops_[slot];
     op.phase = Phase::WaitCas;
-    NodeId owner = cfg_.replicas[op.lock % cfg_.replicas.size()];
-    net_.compare_swap(owner, op.cas_result,
-                      rdma::kFlagOffset + op.lock * sizeof(uint64_t),
+    const auto [owner, offset] = cas_location(cfg_.replicas, op.lock);
+    net_.compare_swap(owner, op.cas_result, offset,
                       0, 1, track(slot, Purpose::AcquireCas));
 }
 void ClientEngine::submit(size_t slot) {
@@ -169,9 +184,8 @@ void ClientEngine::release(size_t slot) {
                   message(Kind::Release, cfg_.self, op.lock, op.request),
                   0, true, lock_lane(op.lock, cfg_.mu_lanes));
     } else {
-        NodeId owner = cfg_.replicas[op.lock % cfg_.replicas.size()];
+        const auto [owner, offset] = cas_location(cfg_.replicas, op.lock);
         op.phase = Phase::WaitCasRelease;
-        size_t offset = rdma::kFlagOffset + op.lock * sizeof(uint64_t);
         if (cfg_.cas_release_guarded) {
             net_.compare_swap(owner, op.cas_result, offset, 1, 0,
                               track(slot, Purpose::ReleaseCas));

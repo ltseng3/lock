@@ -20,6 +20,12 @@ range, replication queues, and lock state. Independent keys can use different
 lanes while all operations on a given key share one order. Handoff also has
 a fixed-deadline mode with three replicas and independent replication lanes.
 
+The benchmark runner accepts `--locks` from 1 to 10,000 for CAS, Mu, and
+Handoff. CAS maps key `k` to memory node `k % node_count` and indexes that
+node's flag array at `k / node_count`. Acquire and release use the same
+mapping. Use the same build on every node in a trial. Mu and Handoff keep
+their existing log format and key-to-lane mapping.
+
 ## Fixed-deadline Handoff
 
 ### Acquiring and releasing a lock

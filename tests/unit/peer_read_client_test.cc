@@ -106,6 +106,47 @@ struct ClientEngineTestAccess {
     static void require(bool ok) {
         if (!ok) throw std::runtime_error("empty critical section regression failed");
     }
+    static void test_cas_shard_local_address() {
+        rdma::Config nc;
+        nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5;
+        cfg.replicas = {1, 2, 3};
+        cfg.backend = Backend::Cas;
+        cfg.lock_count = 10'000;
+
+        for (const bool guarded : {false, true}) {
+            cfg.cas_release_guarded = guarded;
+            ClientEngine engine(net, cfg);
+            for (const LockId key : {1, 4, 9999}) {
+                posted.clear();
+                engine.ops_[0].lock = key;
+                engine.ops_[0].retry_lock = true;
+                engine.submit(0);
+                const auto acquire = last(rdma::CompletionKind::CompareSwap);
+                const auto offset = rdma::kFlagOffset + (key / 3) * sizeof(uint64_t);
+                require(acquire.peer == cfg.replicas[key % 3] && acquire.offset == offset);
+
+                *acquire.result = 1;
+                engine.handle(done(acquire));
+                const auto retry = last(rdma::CompletionKind::CompareSwap);
+                require(retry.peer == acquire.peer && retry.offset == offset && retry.id != acquire.id);
+                *retry.result = 0;
+                engine.handle(done(retry));
+                const auto data = last(rdma::CompletionKind::Write);
+                require(data.offset == rdma::kDataOffset + key * sizeof(uint64_t));
+                engine.handle(done(data));
+
+                const auto release = last(guarded ? rdma::CompletionKind::CompareSwap
+                                                  : rdma::CompletionKind::Write);
+                require(release.peer == acquire.peer && release.offset == offset);
+                if (guarded) *release.result = 1;
+                engine.handle(done(release));
+                require(engine.requests_.empty() && engine.awaited_.empty());
+            }
+        }
+    }
     static void test_empty_sections() {
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);
@@ -569,6 +610,7 @@ struct ClientEngineTestAccess {
     }
 
     static void run() {
+        test_cas_shard_local_address();
         test_empty_sections();
         test_retirement_gc();
         test_fixed_deadline_handoff();

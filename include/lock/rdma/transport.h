@@ -11,6 +11,7 @@
 namespace lock::rdma {
 constexpr size_t kFlagOffset = 0x10000;
 constexpr size_t kDataOffset = 0x20000;
+constexpr size_t kReceiveOffset = 0x40000;
 constexpr size_t kLogOffset = 0x100000;
 constexpr size_t kScratchOffset = 64ULL * 1024 * 1024;
 constexpr size_t kDefaultMemoryBytes = 128ULL * 1024 * 1024;

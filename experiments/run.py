@@ -24,6 +24,7 @@ from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "experiments/bootstrap_cloudlab.sh"
 RESOURCE_MODES = ("off", "poll", "profile")
+MAX_BENCHMARK_LOCKS = 10_000
 EXCLUSIVE_BACKENDS = {"declock": "declock_cql", "shiftlock": "shiftlock_rc_cas"}
 
 def sha() -> str:
@@ -49,8 +50,8 @@ def cases(suite: dict):
         raise ValueError("cql_prefetch must be successor or ring")
     locks = suite["locks"]
     critical_section_ops = suite.get("critical_section_ops", 1)
-    if type(locks) is not int or not 1 <= locks <= 1000:
-        raise ValueError("locks must be an integer in 1..1000")
+    if type(locks) is not int or not 1 <= locks <= MAX_BENCHMARK_LOCKS:
+        raise ValueError(f"locks must be an integer in 1..{MAX_BENCHMARK_LOCKS}")
     if type(critical_section_ops) is not int or critical_section_ops not in (0, 1):
         raise ValueError("critical_section_ops must be 0 or 1")
     for backend, distribution, workers, outstanding, repeat in itertools.product(
@@ -646,8 +647,8 @@ def main() -> int:
     ap.add_argument("--max-trials", type=int)
     ap.add_argument("--keep-going", action="store_true",
                     help="Collect remaining trials if a trial fails")
-    ap.add_argument("--locks", type=int, choices=range(1, 1001),
-                    metavar="1..1000", help="Override number of locks")
+    ap.add_argument("--locks", type=int, choices=range(1, MAX_BENCHMARK_LOCKS + 1),
+                    metavar=f"1..{MAX_BENCHMARK_LOCKS}", help="Override number of locks")
     ap.add_argument("--critical-section-ops", type=int, choices=(0, 1),
                     help="0: immediate release; 1: one completed 8-byte WRITE (default)")
     ap.add_argument("--warmup-seconds", type=int, help="Override suite warmup")

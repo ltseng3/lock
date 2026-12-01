@@ -183,8 +183,14 @@ class TestExperiment(unittest.TestCase):
         for invalid in (-1, 2, True, "0"):
             with self.assertRaises(ValueError):
                 next(cases(dict(self.suite, critical_section_ops=invalid)))
-        with self.assertRaises(ValueError):
-            next(cases(dict(self.suite, locks=0)))
+        large = dict(self.suite, locks=10_000)
+        for backend in ("cas", "mu", "handoff"):
+            case = next(c for c in cases(large) if c["backend"] == backend)
+            for node in self.topo.nodes:
+                self.assertIn("--locks=10000", process_command(self.topo, node, large, case))
+        for invalid in (0, 10_001):
+            with self.assertRaises(ValueError):
+                next(cases(dict(self.suite, locks=invalid)))
 
     def test_gc_only_on_handoff_and_both_roles(self):
         tuned = dict(self.suite, handoff_gc=True)

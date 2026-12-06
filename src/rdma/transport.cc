@@ -813,10 +813,10 @@ void Transport::write_published_records(NodeId peer, std::span<const std::byte> 
             sge.addr = reinterpret_cast<uintptr_t>(&end);
             sge.length = sizeof(end);
         } else {
-            const size_t first = i * kInlineWriteBytes;
-            sge.addr = reinterpret_cast<uintptr_t>(records.data() + first);
-            sge.length = std::min(kInlineWriteBytes, records.size() - first);
-            remote = offset + first * sizeof(uint64_t);
+            const size_t first_byte = i * kInlineWriteBytes;
+            sge.addr = reinterpret_cast<uintptr_t>(records.data() + first_byte);
+            sge.length = std::min(kInlineWriteBytes, records.size() - first_byte);
+            remote = offset + first_byte;
         }
         wr.wr_id = encode(Tag::Write, peer, frontier ? end : 0);
         wr.sg_list = &sge;

@@ -816,7 +816,7 @@ void Transport::write_published_records(NodeId peer, std::span<const std::byte> 
             const size_t first = i * kInlineWriteBytes;
             sge.addr = reinterpret_cast<uintptr_t>(records.data() + first);
             sge.length = std::min(kInlineWriteBytes, records.size() - first);
-            remote = offset + first * sizeof(uint64_t);
+            remote = offset + first;
         }
         wr.wr_id = encode(Tag::Write, peer, frontier ? end : 0);
         wr.sg_list = &sge;

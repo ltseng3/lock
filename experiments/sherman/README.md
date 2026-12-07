@@ -126,6 +126,21 @@ updates and the maximum p99 across writer hosts. With multiple repeats the
 plot uses medians of each trial metric. To regenerate the plot from the
 archive, pass its extracted directory to `plot_latency_sweep.py`.
 
+To change only how popularity maps onto the existing tree, compare sequential
+and shuffled Zipf ranks at selected update-only loads:
+
+    python3 -u experiments/sherman/run_sherman.py \
+      --topology experiments/topologies/apt13.json --build-jobs 2 \
+      --latency-sweep --sweep-update-percent 100 \
+      --zipf-rank-order sequential --zipf-rank-order shuffled \
+      --sweep-load 40 --sweep-load 320 --sweep-load 500 --repeats 3
+
+Shuffling uses one fixed permutation of the preloaded keys for all hosts,
+backends, loads, and repeats. The tree layout, operation mix, and sampled ranks
+stay fixed between the two settings. The archive contains plots with shared
+axes and the fraction of updates targeting the busiest leaf in
+`summary.csv` as `hottest_leaf_update_share`.
+
 To run the original workload bar-chart campaign:
 
     python3 -u experiments/sherman/run_sherman.py \

@@ -39,6 +39,8 @@ SWEEP_CLIENTS = (5, 10)
 SWEEP_LOADS = (10, 40, 80, 160, 320, 500)
 SWEEP_MIXES = (100, 50, 5)
 SWEEP_BACKENDS = ("native", "hamu", "declock")
+ZIPF_RANK_ORDERS = ("sequential", "shuffled")
+ZIPF_PERMUTATION_SEED = 0x5C5A83  # zipf_permutation_seed in trial.cc.
 SWEEP_KEYS = 10_000
 SWEEP_LOCKS = 1024
 
@@ -53,6 +55,7 @@ class Case(NamedTuple):
     writers: tuple
     outstanding: int
     update_percent: Optional[int] = None
+    zipf_rank_order: Optional[str] = None
 
 
 def write_json(path, value):
@@ -76,17 +79,19 @@ def plan(backends, workloads, caps, repeats, port):
                     port += 2
 
 
-def latency_plan(writers, loads, repeats, port):
+def latency_plan(writers, loads, repeats, port, mixes=SWEEP_MIXES, rank_orders=("sequential",)):
     for repeat in range(repeats):
         shift = repeat % len(SWEEP_BACKENDS)
         for count in SWEEP_CLIENTS:
-            for mix in SWEEP_MIXES:
+            for mix in mixes:
                 for load in sorted(loads):
-                    for backend in SWEEP_BACKENDS[shift:] + SWEEP_BACKENDS[:shift]:
-                        cap = 0 if backend == "native" else 16
-                        yield Case(backend, "zipf", cap, repeat, port, port + 1,
-                                   writers[:count], load // count, mix)
-                        port += 2
+                    order_shift = repeat % len(rank_orders)
+                    for order in rank_orders[order_shift:] + rank_orders[:order_shift]:
+                        for backend in SWEEP_BACKENDS[shift:] + SWEEP_BACKENDS[:shift]:
+                            cap = 0 if backend == "native" else 16
+                            yield Case(backend, "zipf", cap, repeat, port, port + 1,
+                                       writers[:count], load // count, mix, order)
+                            port += 2
 
 
 def select_compilers(remote, nodes, requested, metadata):
@@ -245,12 +250,13 @@ def wait_for_writer_count(host, port, count):
 
 
 def summarize_trial(directory, workload, operations, writer_count, outstanding=1, cohort_cap=0,
-                    update_percent=None):
+                    update_percent=None, zipf_rank_order=None):
     messages = []
     updates = operations if update_percent is None else operations * update_percent // 100
     update_samples = []
     worst_p99 = 0
     borrowed = 0
+    hottest_leaf_counts = set()
     for writer in range(writer_count):
         log = (directory / f"writer-{writer}.log").read_text()
         markers = [line.split() for line in log.splitlines() if line.startswith("SHERMAN_OK ")]
@@ -259,6 +265,12 @@ def summarize_trial(directory, workload, operations, writer_count, outstanding=1
         values = tuple(map(int, markers[0][1:]))
         if len(values) != 6 or values[:2] != (writer, operations) or values[2] <= 0:
             raise ValueError(f"invalid result from writer {writer}")
+        if zipf_rank_order:
+            ranks = [line.split()[1:] for line in log.splitlines()
+                     if line.startswith("SHERMAN_ZIPF_RANKS ")]
+            if len(ranks) != 1 or len(ranks[0]) != 2 or ranks[0][0] != zipf_rank_order:
+                raise ValueError(f"invalid Zipf rank result from writer {writer}")
+            hottest_leaf_counts.add(int(ranks[0][1]))
         if cohort_cap:
             cohort = [line.split()[1:] for line in log.splitlines()
                       if line.startswith("SHERMAN_COHORT ")]
@@ -300,6 +312,12 @@ def summarize_trial(directory, workload, operations, writer_count, outstanding=1
         raise ValueError("invalid Sherman leaf count")
     total_updates = updates * writer_count
     total_operations = operations * writer_count
+    hottest_share = None
+    if zipf_rank_order:
+        if len(hottest_leaf_counts) != 1 or not 0 <= min(hottest_leaf_counts) <= total_updates:
+            raise ValueError("writers disagree on the hottest-leaf update count")
+        if total_updates:
+            hottest_share = min(hottest_leaf_counts) / total_updates
     layout = messages[0][4]
     if any(message[3:] != (leaves, layout, keys + total_updates) for message in messages):
         raise ValueError("writers disagree on the leaf layout or final values")
@@ -311,6 +329,7 @@ def summarize_trial(directory, workload, operations, writer_count, outstanding=1
             "cohort_cap": cohort_cap, "cohort_borrowed_updates": borrowed,
             "operations": total_operations, "updates": total_updates, "searches": total_operations - total_updates,
             "update_percent": 100 if update_percent is None else update_percent,
+            "zipf_rank_order": zipf_rank_order, "hottest_leaf_update_share": hottest_share,
             "preloaded_keys": keys, "leaves": leaves, "layout": layout, "elapsed_ns": elapsed,
             "updates_per_second": total_updates * 1e9 / elapsed, "update_p99_us": update_p99,
             "operations_per_second": total_operations * 1e9 / elapsed,
@@ -318,12 +337,14 @@ def summarize_trial(directory, workload, operations, writer_count, outstanding=1
 
 
 def trial(remote, topo, deploy, out, case, operations):
-    backend, workload, cohort_cap, repeat, cache_port, lock_port, writers, outstanding, mix = case
+    backend, workload, cohort_cap, repeat, cache_port, lock_port, writers, outstanding, mix, order = case
     name = f"{repeat + 1:02d}-{workload}-{backend}"
     if cohort_cap:
         name += f"-c{cohort_cap}"
     if mix is not None:
         name += f"-{len(writers)}h-{len(writers) * outstanding}slots-u{mix}"
+        if order == "shuffled":
+            name += "-shuffled"
     directory = out / "trials" / name
     directory.mkdir(parents=True)
     folder = f"{deploy}/runs/{name}"
@@ -343,6 +364,7 @@ def trial(remote, topo, deploy, out, case, operations):
     write_json(directory / "settings.json", dict(backend=backend, workload=workload, repeat=repeat,
                operations_per_writer=operations, updates_per_writer=operations * (mix or 100) // 100,
                update_percent=100 if mix is None else mix,
+               zipf_rank_order=order, zipf_permutation_seed=ZIPF_PERMUTATION_SEED if order == "shuffled" else None,
                preloaded_keys=SWEEP_KEYS if mix is not None else (1 if workload == "hot" else 1024),
                writers=writers, outstanding_per_client=outstanding,
                total_outstanding=writer_count * outstanding, cohort_cap=cohort_cap, lock_hosts=(
@@ -372,7 +394,7 @@ def trial(remote, topo, deploy, out, case, operations):
                 f"--writer={rank}", f"--node-id={node.id}", f"--cohort-cap={cohort_cap}",
                 *slots, *network]
         if mix is not None:
-            args += ["--key-sweep=1", f"--update-percent={mix}"]
+            args += ["--key-sweep=1", f"--update-percent={mix}", f"--zipf-rank-order={order}"]
         if backend == "hamu":
             args += fixed
         env = ["env", f"SHERMAN_DEVICE={topo.device}", f"SHERMAN_IB_PORT={topo.ib_port}",
@@ -438,7 +460,7 @@ def trial(remote, topo, deploy, out, case, operations):
             (directory / "collection.log").write_text("\n".join(errors) + "\n")
     return dict(backend=backend, workload=workload, repeat=repeat + 1,
                 **summarize_trial(directory, workload, operations, writer_count, outstanding,
-                                  cohort_cap, mix))
+                                  cohort_cap, mix, order))
 
 
 def main():
@@ -460,6 +482,10 @@ def main():
                         help="sweep Sherman native, HaMu, and DecLock over Zipf update/search mixes")
     parser.add_argument("--sweep-load", type=int, action="append", choices=SWEEP_LOADS,
                         help="limit --latency-sweep to selected cluster-wide loads; repeat as needed")
+    parser.add_argument("--sweep-update-percent", type=int, action="append", choices=SWEEP_MIXES,
+                        help="limit --latency-sweep to selected update mixes; repeat as needed")
+    parser.add_argument("--zipf-rank-order", action="append", choices=ZIPF_RANK_ORDERS,
+                        help="map Zipf ranks to sequential or shuffled keys in --latency-sweep")
     parser.add_argument("--first-port", type=int, default=28725)
     parser.add_argument("--compiler", help="C++ compiler on every build host (default: auto-detect)")
     parser.add_argument("--build-jobs", type=int, default=4,
@@ -492,13 +518,17 @@ def main():
         backends = SWEEP_BACKENDS
         caps = [0, 16]
         loads = args.sweep_load or SWEEP_LOADS
+        mixes = args.sweep_update_percent or SWEEP_MIXES
+        rank_orders = args.zipf_rank_order or ("sequential",)
         if len(loads) != len(set(loads)) or max(loads) // min(SWEEP_CLIENTS) > operations:
             parser.error("sweep loads must be distinct and fit the per-host operation count")
-        cases = list(latency_plan(writers, loads, repeats, args.first_port))
+        if len(mixes) != len(set(mixes)) or len(rank_orders) != len(set(rank_orders)):
+            parser.error("sweep update mixes and Zipf rank orders must be distinct")
+        cases = list(latency_plan(writers, loads, repeats, args.first_port, mixes, rank_orders))
         plot_script = "plot_latency_sweep.py"
     else:
-        if args.sweep_load:
-            parser.error("--sweep-load requires --latency-sweep")
+        if args.sweep_load or args.sweep_update_percent or args.zipf_rank_order:
+            parser.error("sweep loads, update mixes, and Zipf rank orders require --latency-sweep")
         count = args.client_count if args.client_count is not None else 2
         if args.writers is None and not 2 <= count <= writer_limit:
             parser.error(f"--client-count must be between 2 and {writer_limit}")
@@ -529,6 +559,7 @@ def main():
         for case in cases:
             print(f"{case.repeat + 1:02d} {case.workload:7s} {case.backend:12s} writers={case.writers} "
                   f"slots={len(case.writers) * case.outstanding} update%={case.update_percent or 100} "
+                  f"ranks={case.zipf_rank_order or 'leaf'} "
                   f"operations/writer={operations} cohort-cap={case.cohort_cap} "
                   f"cache={case.cache_port} lock={case.lock_port}")
         return
@@ -555,6 +586,8 @@ def main():
                "latency_sweep": args.latency_sweep, "operations_per_writer": operations,
                "outstanding_per_client": None if args.latency_sweep else outstanding, "cohort_caps": caps,
                "sweep_loads": sorted(loads) if args.latency_sweep else None,
+               "sweep_update_percents": mixes if args.latency_sweep else None,
+               "zipf_rank_orders": rank_orders if args.latency_sweep else None,
                "build_jobs": args.build_jobs, "build_timeout": args.build_timeout})
     if dirty:
         (meta / "worktree.diff").write_text(subprocess.check_output(
@@ -583,7 +616,8 @@ def main():
             for case in cases:
                 print(f"{case.repeat + 1:02d} {case.workload} {case.backend} "
                       f"hosts={len(case.writers)} slots={len(case.writers) * case.outstanding} "
-                      f"update%={case.update_percent or 100} cohort-cap={case.cohort_cap}", flush=True)
+                      f"update%={case.update_percent or 100} ranks={case.zipf_rank_order or 'leaf'} "
+                      f"cohort-cap={case.cohort_cap}", flush=True)
                 row = trial(remote, topo, deploy, out, case, operations)
                 layout = (row["leaves"], row["layout"])
                 if layouts.setdefault(row["preloaded_keys"], layout) != layout:

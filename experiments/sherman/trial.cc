@@ -30,6 +30,7 @@ using DecLock = lock::exclusive::Client<lock::exclusive::Protocol::DecLock>;
 constexpr auto control_timeout = std::chrono::seconds(60);
 constexpr size_t sweep_locks = 1024;
 constexpr Key sweep_keys = 10'000;
+constexpr uint32_t zipf_permutation_seed = 0x5c5a83;
 
 struct Settings {
     std::string backend, workload;
@@ -39,7 +40,7 @@ struct Settings {
     std::vector<NodeId> replicas;
     lock::rdma::Config net;
     lock::ClientConfig client;
-    bool memory, key_sweep;
+    bool memory, key_sweep, shuffled_ranks;
 };
 
 bool native(const std::string& name) { return name == "native" || name == "native-split"; }
@@ -52,6 +53,10 @@ Settings settings(const lock::Options& opt) {
     s.slots = opt.number("outstanding-per-client", 1);
     s.cohort_cap = opt.number("cohort-cap", 0);
     s.key_sweep = opt.number("key-sweep", 0) == 1;
+    const auto rank_order = opt.get("zipf-rank-order", "sequential");
+    if (rank_order != "sequential" && (rank_order != "shuffled" || !s.key_sweep))
+        throw std::invalid_argument("shuffled Zipf ranks require the Sherman key sweep");
+    s.shuffled_ranks = rank_order == "shuffled";
     const auto update_percent = opt.number("update-percent", 100);
     const auto writer = opt.number("writer", 0);
     const auto writer_count = opt.number("writer-count", 2);
@@ -296,9 +301,9 @@ struct Placement {
     lock::LockId lock;
 };
 
-std::vector<Operation> operation_stream(const Settings& s, const std::vector<Key>& representatives,
+std::vector<Operation> operation_stream(const Settings& s, const std::vector<Key>& rank_keys,
                                         unsigned writer) {
-    const auto picks = stream(s, s.key_sweep ? sweep_keys : representatives.size(), writer);
+    const auto picks = stream(s, rank_keys.size(), writer);
     std::vector<uint8_t> updates(s.updates);
     std::fill_n(updates.begin(), s.updates * s.update_percent / 100, 1);
     if (s.update_percent != 100) {
@@ -308,7 +313,7 @@ std::vector<Operation> operation_stream(const Settings& s, const std::vector<Key
     std::vector<Operation> operations;
     operations.reserve(picks.size());
     for (size_t i = 0; i < picks.size(); ++i)
-        operations.push_back({s.key_sweep ? picks[i] + 1 : representatives[picks[i]], updates[i] != 0});
+        operations.push_back({rank_keys[picks[i]], updates[i] != 0});
     return operations;
 }
 
@@ -429,13 +434,22 @@ void writer(const Settings& s) {
     if (s.key_sweep ? (leaves < 2 || stripes.size() > sweep_locks) : leaves != (hot ? 1 : 37))
         throw std::runtime_error("unexpected number of Sherman leaves");
 
+    auto rank_keys = std::move(representatives);
+    if (s.key_sweep) {
+        rank_keys.resize(keys);
+        std::iota(rank_keys.begin(), rank_keys.end(), Key{1});
+        if (s.shuffled_ranks) {
+            std::mt19937 rng(zipf_permutation_seed);
+            std::shuffle(rank_keys.begin(), rank_keys.end(), rng);
+        }
+    }
     std::vector<Value> expected(keys + 1, 1);
-    const auto operations = operation_stream(s, representatives, s.writer);
+    const auto operations = operation_stream(s, rank_keys, s.writer);
     for (const auto& op : operations)
         if (op.update) ++expected[op.key];
     for (unsigned rank = 0; rank < s.writer_count; ++rank) {
         if (rank == s.writer) continue;
-        for (const auto& op : operation_stream(s, representatives, rank))
+        for (const auto& op : operation_stream(s, rank_keys, rank))
             if (op.update) ++expected[op.key];
     }
 
@@ -447,11 +461,13 @@ void writer(const Settings& s) {
     lock.stop();
     dsm.barrier("sherman-finished");
     Value final_sum = 0;
+    std::vector<Value> leaf_updates(leaves, 0);
     for (Key key = 1; key <= keys; ++key) {
         Value value{};
         if (!tree.search(key, value) || value != expected[key])
             throw std::runtime_error("incorrect final Sherman value for key " + std::to_string(key));
         final_sum += value;
+        if (s.key_sweep) leaf_updates[leaf_ids.at(placement[key].leaf.val)] += value - 1;
     }
     std::ofstream output("samples.csv");
     output << (s.key_sweep ? "operation,latency_ns\n" : "update_ns\n");
@@ -464,6 +480,9 @@ void writer(const Settings& s) {
     std::cout << "SHERMAN_OK " << s.writer << ' ' << s.updates << ' ' << elapsed << ' '
               << leaves << ' ' << fingerprint << ' ' << final_sum << std::endl;
     if (s.cohort_cap) std::cout << "SHERMAN_COHORT " << s.cohort_cap << ' ' << borrowed << std::endl;
+    if (s.key_sweep)
+        std::cout << "SHERMAN_ZIPF_RANKS " << (s.shuffled_ranks ? "shuffled" : "sequential") << ' '
+                  << *std::max_element(leaf_updates.begin(), leaf_updates.end()) << std::endl;
     dsm.barrier("sherman-verified");
 }
 

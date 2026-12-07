@@ -62,12 +62,16 @@ def plot(directory):
                 y = [median(float(row["worst_client_p99_us"]) for row in rows) for rows in points]
                 ax.plot(x, y, marker=marker, markersize=5, lw=1.7, color=color, label=label)
             ax.set_title(f"{title}\n{hosts} client hosts", loc="left", weight="bold", fontsize=11)
-            ax.set_xlim(left=0)
             ax.set_yscale("log")
             ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 3)))
             ax.yaxis.set_major_formatter(FuncFormatter(latency_label))
             ax.tick_params(axis="y", labelleft=True)
             ax.grid(True, alpha=.25)
+
+    # Finalize shared x limits after both host counts have plotted their data.
+    for column in axes.T:
+        rightmost = max(max(line.get_xdata()) for ax in column for line in ax.lines)
+        column[0].set_xlim(0, rightmost * 1.05)
 
     fig.suptitle("Sherman B+ tree throughput versus p99 latency",
                  x=.09, y=.978, ha="left", fontsize=19, weight="bold")

@@ -95,10 +95,14 @@ class Remote:
     def _is_local(self, node: Node) -> bool:
         return node.id == self.local_node_id
 
-    def _ssh_options(self) -> list[str]:
+    def _ssh_options(self, *, keepalive: bool = True) -> list[str]:
         result = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-                  "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
-                  "-o", "ServerAliveCountMax=3"]
+                  "-o", "ConnectTimeout=10"]
+        if keepalive:
+            result += ["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+        else:
+            result += ["-n", "-T", "-o", "ServerAliveInterval=0", "-o", "TCPKeepAlive=no",
+                       "-o", "ControlPath=none"]
         if self.identity:
             result += ["-i", self.identity]
         return result
@@ -107,12 +111,12 @@ class Remote:
         return f"{self.user}@{node.ssh_host}"
 
     def command(self, node: Node, script: str, check: bool = True, *,
-                timeout: int = 30, operation: str = "command") -> str:
+                timeout: int = 30, operation: str = "command", ssh_keepalive: bool = True) -> str:
         if self._is_local(node):
             cmd = ["bash", "-lc", script]
             location = f"local node {node.id}"
         else:
-            cmd = ["ssh", *self._ssh_options(), self._target(node),
+            cmd = ["ssh", *self._ssh_options(keepalive=ssh_keepalive), self._target(node),
                    "bash", "-lc", shlex.quote(script)]
             location = f"ssh node {node.id}"
         if self.dry_run:

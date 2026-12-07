@@ -77,6 +77,7 @@ def recovery_suites(repetitions: int, victim: int, client_count: int = 5):
     fixed.update(workers=[4], outstanding=[16], prepared_window=64,
                  handoff_inflight_window=256, handoff_marker_batch=16,
                  replication_batch=16, handoff_recovery_trace=True,
+                 wait_for_client_exit=True,
                  duration_seconds=5, repetitions=repetitions)
     workloads = {
         "uniform": dict(locks=1000, distributions=["uniform"], critical_section_ops=0),

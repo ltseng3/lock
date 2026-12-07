@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "experiments"))
 from cluster import Remote, Topology
 from unittest import mock
 import tempfile
-from run import cases, follower_progress, process_command, validate_fixed_handoff, wait_for
+from run import cases, follower_progress, process_command, run_case, validate_fixed_handoff, wait_for
 from handoff_bottlenecks import recovery_suites
 
 class TestExperiment(unittest.TestCase):
@@ -88,6 +88,7 @@ class TestExperiment(unittest.TestCase):
         suites = dict(recovery_suites(1, 8))
         self.assertEqual(len(suites), 33)
         for suite in suites.values():
+            self.assertTrue(suite["wait_for_client_exit"])
             validate_fixed_handoff(self.topo, suite)
             case = next(cases(suite))
             for node in self.topo.nodes:
@@ -98,6 +99,35 @@ class TestExperiment(unittest.TestCase):
         invalid["fixed_handoff"] = dict(invalid["fixed_handoff"], leader_crash_ms=2000)
         with self.assertRaisesRegex(ValueError, "follower crash must run on its own"):
             validate_fixed_handoff(self.topo, invalid)
+
+    def test_recovery_reads_logs_after_surviving_clients_exit(self):
+        suite = dict(recovery_suites(1, 8))["zipf-client-then-leader"]
+        survivors = set(self.topo.clients) - {8}
+        exited = set()
+        remote = mock.Mock(dry_run=False)
+
+        def launch(remote, topo, suite, case, remote_dir, folder, name, smoke, start_client):
+            for node_id in survivors:
+                start_client(topo.by_id(node_id), ["client"])
+            return {"client": {"failed": 8}, "leader": {"failed": 1, "replacement": 2}}
+
+        def client_exit(remote, node, *args, wait_timeout=None, **kwargs):
+            self.assertGreater(wait_timeout, 0)
+            exited.add(node.id)
+
+        def command(node, script, **kwargs):
+            self.assertEqual(exited, survivors)
+            return "ERROR end fixture after log collection" if script.startswith("cat ") else ""
+
+        remote.command.side_effect = command
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("run.launch_trial", side_effect=launch), \
+                mock.patch("run.start_node", side_effect=client_exit), \
+                mock.patch("run.wait_for", side_effect=AssertionError("unexpected log poll")):
+            with self.assertRaisesRegex(RuntimeError, "reported a runtime error"):
+                run_case(remote, self.topo, suite, next(cases(suite)), "/tmp/lock-test", pathlib.Path(directory))
+        self.assertEqual(exited, survivors)
+        self.assertTrue(remote.collect.called)
 
     def test_ip_mapping_and_partition(self):
         self.assertEqual(len(self.topo.nodes), 8)

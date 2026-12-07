@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import replace
 
@@ -253,21 +253,39 @@ def rdma_memlock_kib(node, smoke: bool = False, server_memory_mib: int = 512) ->
 
 def start_node(remote: Remote, node, remote_dir: str,
                run_name: str, argv: list[str], smoke: bool = False,
-               server_memory_mib: int = 512) -> None:
+               server_memory_mib: int = 512, *, wait_timeout: int | None = None) -> None:
     folder = f"{remote_dir}/runs/{run_name}"
     cmd = shlex.join(argv)
     launch_process(remote, node, remote_dir, folder, cmd, "node.log", "pid",
-                   memlock_kib=rdma_memlock_kib(node, smoke, server_memory_mib))
+                   memlock_kib=rdma_memlock_kib(node, smoke, server_memory_mib),
+                   wait_timeout=wait_timeout)
 
 
-def launch_process(remote, node, remote_dir, folder, cmd, log, pid, *, memlock_kib=None):
+def launch_process(remote, node, remote_dir, folder, cmd, log, pid, *,
+                   memlock_kib=None, wait_timeout=None):
     memlock = (f"source experiments/rdma_memlock.sh && ensure_rdma_memlock {memlock_kib} || exit; "
                if memlock_kib is not None else "")
+    pid_path = shlex.quote(f"{folder}/{pid}")
     launch = (f"mkdir -p {shlex.quote(folder)} && cd {shlex.quote(remote_dir)} || exit; "
               f"{memlock}"
-              f"nohup {cmd} > {shlex.quote(folder + '/' + log)} 2>&1 < /dev/null "
-              f"& echo $! > {shlex.quote(folder + '/' + pid)}")
-    remote.command(node, launch)
+              f"nohup {cmd} > {shlex.quote(folder + '/' + log)} 2>&1 < /dev/null & ")
+    if wait_timeout is None:
+        remote.command(node, launch + f"echo $! > {pid_path}")
+        return
+    # The launch shell waits on its local child. SSH carries the exit status
+    # after completion. The benchmark writes its entire trace to node.log.
+    wait_for_exit = (
+        "child=$!\n"
+        f"pid_file={pid_path}\n"
+        "trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; rm -f \"$pid_file\"; exit 1' HUP INT TERM\n"
+        "printf '%s\\n' \"$child\" > \"$pid_file\" || { kill \"$child\"; wait \"$child\"; exit 1; }\n"
+        "wait \"$child\"\n"
+        "status=$?\n"
+        'rm -f "$pid_file"\n'
+        'exit "$status"'
+    )
+    remote.command(node, launch + wait_for_exit, timeout=wait_timeout,
+                   operation="wait for client exit", ssh_keepalive=False)
 
 
 def start_resource_poll(remote, topo, node, remote_dir, folder, suite):
@@ -366,20 +384,28 @@ def build_command(remote_dir: str, compiler: str) -> str:
             + " || { echo 'RDMA targets missing. Check CMake output and libibverbs.' >&2; exit 1; })")
 
 
-def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
+def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke, start_client=None):
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
     server_mib = suite.get("server_memory_mib", 512)
     leader_delay = fixed.get("leader_crash_ms")
     client_delay = fixed.get("client_crash_ms")
     follower_delay = fixed.get("follower_crash_ms")
+
+    def start_benchmark(node, argv):
+        if start_client is not None and node.role == "client":
+            start_client(node, argv)
+        else:
+            start_node(remote, node, remote_dir, name, argv, smoke, server_mib)
+
     if leader_delay is None and client_delay is None and follower_delay is None:
         if case.get("resource_mode") == "poll":
             remote.parallel(topo.nodes, lambda node: start_resource_poll(
                 remote, topo, node, remote_dir, folder, suite))
-        remote.parallel(topo.nodes, lambda node: start_node(
-            remote, node, remote_dir, name, process_command(topo, node, suite, case, smoke), smoke, server_mib))
-        wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
-                 min(120, suite.get("watchdog_seconds", 90)))
+        remote.parallel(topo.nodes, lambda node: start_benchmark(
+            node, process_command(topo, node, suite, case, smoke)))
+        if start_client is None:
+            wait_for(remote, topo.nodes, folder, "RDMA_SMOKE_OK" if smoke else "READY node=",
+                     min(120, suite.get("watchdog_seconds", 90)))
         return {}
 
     target = topo.by_id(topo.controller_node_id).rdma_ip
@@ -403,7 +429,7 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke):
                 launch_process(remote, node, remote_dir, folder, cmd, "control.log", "launcher.pid",
                                memlock_kib=rdma_memlock_kib(node, server_memory_mib=server_mib))
             else:
-                start_node(remote, node, remote_dir, name, argv, server_memory_mib=server_mib)
+                start_benchmark(node, argv)
 
         remote.parallel(topo.nodes, launch)
         for control in (leader, client, follower):
@@ -463,14 +489,23 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     result_dir.mkdir(parents=True, exist_ok=True)
     manifest = dict(case=case, name=name, valid=False, error=None,
                     nodes=[n.id for n in topo.nodes])
+    wait_for_exit = not smoke and suite.get("wait_for_client_exit", False)
+    wait_timeout = None
+    if wait_for_exit:
+        manifest["completion_wait"] = "client_process_exit"
+        watchdog = suite["watchdog_seconds"]
+        wait_timeout = (min(120, watchdog) + suite["warmup_seconds"]
+                        + suite["duration_seconds"] + watchdog)
     if exclusive:
         manifest["memory_node"] = topo.replicas[0]
     if remote.dry_run:
         for node in topo.nodes:
             if case.get("resource_mode") == "poll":
                 start_resource_poll(remote, topo, node, remote_dir, folder, suite)
+            tracked = wait_for_exit and node.role == "client" and node.id != fixed.get("victim")
             start_node(remote, node, remote_dir, name,
-                       process_command(topo, node, suite, case, smoke), smoke, suite.get("server_memory_mib", 512))
+                       process_command(topo, node, suite, case, smoke), smoke, suite.get("server_memory_mib", 512),
+                       wait_timeout=wait_timeout if tracked else None)
         manifest["dry_run"] = True
         (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         return manifest
@@ -479,16 +514,31 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
         supervisors.add(fixed["victim"])
     if fixed.get("follower_crash_ms"):
         supervisors.add(topo.replicas[1])
+    client_pool = ThreadPoolExecutor(max_workers=len(topo.clients)) if wait_for_exit else None
+    client_exits = {}
+
+    def start_client(node, argv):
+        client_exits[node.id] = client_pool.submit(
+            start_node, remote, node, remote_dir, name, argv,
+            server_memory_mib=suite.get("server_memory_mib", 512), wait_timeout=wait_timeout)
+
     try:
-        injection = launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke)
+        injection = launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke,
+                                 start_client if wait_for_exit else None)
         if injection:
             manifest["injection"] = injection
         victim = injection.get("client", {}).get("failed")
         survivors = tuple(n for n in topo.clients if n != victim)
-        if "leader" in injection:
+        if wait_for_exit:
+            if set(client_exits) != set(survivors):
+                raise RuntimeError("missing client exit handles")
+            wait(client_exits.values())
+            for future in client_exits.values():
+                future.result()
+        elif "leader" in injection:
             wait_for(remote, (topo.by_id(topo.replicas[1]),), folder,
                      "HANDOFF_RECOVERY_RESULT ", suite["watchdog_seconds"])
-        if not smoke:
+        if not smoke and not wait_for_exit:
             duration = (suite["warmup_seconds"] + suite["duration_seconds"] +
                         suite["watchdog_seconds"])
             wait_for(remote, tuple(topo.by_id(n) for n in survivors),
@@ -654,6 +704,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 except Exception as exc:
                     manifest.setdefault("cleanup_errors", []).append(
                         f"node {node.id}: {exc}")
+        if client_pool is not None:
+            client_pool.shutdown()
         if manifest.get("collection_errors") or manifest.get("cleanup_errors"):
             manifest["valid"] = False
         (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

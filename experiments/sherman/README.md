@@ -102,7 +102,31 @@ empties or, for HaMu, when the current lease lacks time for another update.
 The sweep builds once and records the number of locally borrowed updates in
 `summary.csv`, with a separate workload plot for each cap.
 
-For the full figure, omit the backend, workload, update, and repeat filters:
+## Throughput and latency sweep
+
+On the Apt13 controller, run:
+
+    python3 -u experiments/sherman/run_sherman.py \
+      --topology experiments/topologies/apt13.json --build-jobs 2 --latency-sweep
+
+This builds once and schedules 108 trials per repeat. It uses 5 and 10 client
+hosts, 10, 40, 80, 160, 320, and 500 outstanding operations cluster-wide, and
+100%, 50%, and 5% updates. Each host completes 40,000 operations against
+10,000 preloaded keys chosen with Zipf 0.99. Searches use Sherman's lock-free
+search path. Updates use Sherman native, HaMu with cap 16, or DecLock with
+cap 16. Tree data QPs and the HaMu client-to-leader and DecLock client-to-memory
+links use read/atomic depth 4. The three backends use the same seeded keys,
+mixes, and lock-stripe mapping. The default is one repeat.
+
+Add `--sweep-load 40` for an 18-trial check. Repeat the flag to choose several
+loads. The archive includes `throughput-vs-latency.png`,
+`throughput-vs-latency.pdf`, operation-tagged latency samples, and
+`summary.csv`. Each point uses throughput over all completed searches and
+updates and the maximum p99 across writer hosts. With multiple repeats the
+plot uses medians of each trial metric. To regenerate the plot from the
+archive, pass its extracted directory to `plot_latency_sweep.py`.
+
+To run the original workload bar-chart campaign:
 
     python3 -u experiments/sherman/run_sherman.py \
       --topology experiments/topologies/apt13.json

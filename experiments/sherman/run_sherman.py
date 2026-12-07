@@ -18,6 +18,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory, mkdtemp
 import time
+from typing import NamedTuple, Optional
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -34,6 +35,24 @@ COHORT_BACKENDS = {"hamu", "declock"}
 MAX_WRITERS = 10  # MAX_MACHINE in the Sherman patch.
 MAX_OUTSTANDING = 128  # kMaxCoro in the Sherman patch.
 MAX_COHORT_CAP = 16  # max_cohort_cap in local_cohorts.h.
+SWEEP_CLIENTS = (5, 10)
+SWEEP_LOADS = (10, 40, 80, 160, 320, 500)
+SWEEP_MIXES = (100, 50, 5)
+SWEEP_BACKENDS = ("native", "hamu", "declock")
+SWEEP_KEYS = 10_000
+SWEEP_LOCKS = 1024
+
+
+class Case(NamedTuple):
+    backend: str
+    workload: str
+    cohort_cap: int
+    repeat: int
+    cache_port: int
+    lock_port: int
+    writers: tuple
+    outstanding: int
+    update_percent: Optional[int] = None
 
 
 def write_json(path, value):
@@ -55,6 +74,19 @@ def plan(backends, workloads, caps, repeats, port):
                 for backend in backends[shift:] + backends[:shift]:
                     yield backend, workload, cap, repeat, port, port + 1
                     port += 2
+
+
+def latency_plan(writers, loads, repeats, port):
+    for repeat in range(repeats):
+        shift = repeat % len(SWEEP_BACKENDS)
+        for count in SWEEP_CLIENTS:
+            for mix in SWEEP_MIXES:
+                for load in sorted(loads):
+                    for backend in SWEEP_BACKENDS[shift:] + SWEEP_BACKENDS[:shift]:
+                        cap = 0 if backend == "native" else 16
+                        yield Case(backend, "zipf", cap, repeat, port, port + 1,
+                                   writers[:count], load // count, mix)
+                        port += 2
 
 
 def select_compilers(remote, nodes, requested, metadata):
@@ -212,9 +244,12 @@ def wait_for_writer_count(host, port, count):
     cache_command(host, port, b"get serverNum\r\n", joined)
 
 
-def summarize_trial(directory, workload, updates, writer_count, outstanding=1, cohort_cap=0):
+def summarize_trial(directory, workload, operations, writer_count, outstanding=1, cohort_cap=0,
+                    update_percent=None):
     messages = []
-    samples = []
+    updates = operations if update_percent is None else operations * update_percent // 100
+    update_samples = []
+    worst_p99 = 0
     borrowed = 0
     for writer in range(writer_count):
         log = (directory / f"writer-{writer}.log").read_text()
@@ -222,7 +257,7 @@ def summarize_trial(directory, workload, updates, writer_count, outstanding=1, c
         if len(markers) != 1:
             raise ValueError(f"expected a verified result from writer {writer}")
         values = tuple(map(int, markers[0][1:]))
-        if len(values) != 6 or values[:2] != (writer, updates) or values[2] <= 0:
+        if len(values) != 6 or values[:2] != (writer, operations) or values[2] <= 0:
             raise ValueError(f"invalid result from writer {writer}")
         if cohort_cap:
             cohort = [line.split()[1:] for line in log.splitlines()
@@ -236,34 +271,59 @@ def summarize_trial(directory, workload, updates, writer_count, outstanding=1, c
             borrowed += count
         with (directory / f"samples-{writer}.csv").open(newline="") as stream:
             reader = csv.DictReader(stream)
-            if reader.fieldnames != ["update_ns"]:
+            if update_percent is None and reader.fieldnames == ["update_ns"]:
+                times = [int(row["update_ns"]) for row in reader]
+                update_samples.extend(times)
+            elif update_percent is not None and reader.fieldnames == ["operation", "latency_ns"]:
+                times = []
+                writing = []
+                for row in reader:
+                    ns = int(row["latency_ns"])
+                    times.append(ns)
+                    if row["operation"] == "update":
+                        writing.append(ns)
+                    elif row["operation"] != "search":
+                        raise ValueError("invalid Sherman operation")
+                if len(writing) != updates:
+                    raise ValueError("Sherman samples disagree with the requested update mix")
+                update_samples.extend(writing)
+            else:
                 raise ValueError("invalid Sherman latency schema")
-            timings = [int(row["update_ns"]) for row in reader]
-        if len(timings) != updates or any(t <= 0 for t in timings):
+        if len(times) != operations or any(t <= 0 for t in times):
             raise ValueError("sample count or timings disagree with writer result")
-        samples.extend(timings)
+        times.sort()
+        worst_p99 = max(worst_p99, times[math.ceil(.99 * len(times)) - 1])
         messages.append(values)
-    leaves = 1 if workload == "hot" else 37
-    keys = 1 if workload == "hot" else 1024
+    leaves = messages[0][3] if update_percent is not None else (1 if workload == "hot" else 37)
+    keys = SWEEP_KEYS if update_percent is not None else (1 if workload == "hot" else 1024)
+    if not 1 <= leaves <= keys:
+        raise ValueError("invalid Sherman leaf count")
     total_updates = updates * writer_count
+    total_operations = operations * writer_count
     layout = messages[0][4]
     if any(message[3:] != (leaves, layout, keys + total_updates) for message in messages):
         raise ValueError("writers disagree on the leaf layout or final values")
     elapsed = max(message[2] for message in messages)
-    samples.sort()
+    update_samples.sort()
+    update_p99 = update_samples[math.ceil(.99 * len(update_samples)) - 1] / 1000 if update_samples else None
     return {"clients": writer_count, "outstanding_per_client": outstanding,
             "total_outstanding": writer_count * outstanding,
             "cohort_cap": cohort_cap, "cohort_borrowed_updates": borrowed,
-            "updates": total_updates, "leaves": leaves, "layout": layout,
-            "elapsed_ns": elapsed, "updates_per_second": len(samples) * 1e9 / elapsed,
-            "update_p99_us": samples[math.ceil(.99 * len(samples)) - 1] / 1000}
+            "operations": total_operations, "updates": total_updates, "searches": total_operations - total_updates,
+            "update_percent": 100 if update_percent is None else update_percent,
+            "preloaded_keys": keys, "leaves": leaves, "layout": layout, "elapsed_ns": elapsed,
+            "updates_per_second": total_updates * 1e9 / elapsed, "update_p99_us": update_p99,
+            "operations_per_second": total_operations * 1e9 / elapsed,
+            "worst_client_p99_us": worst_p99 / 1000}
 
 
-def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_port, lock_port,
-          updates, outstanding, cohort_cap):
+def trial(remote, topo, deploy, out, case, operations):
+    backend, workload, cohort_cap, repeat, cache_port, lock_port, writers, outstanding, mix = case
     name = f"{repeat + 1:02d}-{workload}-{backend}"
     if cohort_cap:
         name += f"-c{cohort_cap}"
+    if mix is not None:
+        name += f"-{len(writers)}h-{len(writers) * outstanding}slots-u{mix}"
     directory = out / "trials" / name
     directory.mkdir(parents=True)
     folder = f"{deploy}/runs/{name}"
@@ -273,7 +333,7 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
     peers = ",".join(f"{node}@{topo.by_id(node).rdma_ip}" for node in (*replica_ids, *writers))
     mem_ip = memory.rdma_ip
     epoch = time.time_ns() // 1000 - 10_000_000
-    locks = 1 if workload == "hot" else 64
+    locks = SWEEP_LOCKS if mix is not None else (1 if workload == "hot" else 64)
     network = [f"--peers={peers}", f"--tcp-port={lock_port}", f"--ib-port={topo.ib_port}",
                f"--device={topo.device}", "--replicas=" + ",".join(map(str, replica_ids))]
     writer_count = len(writers)
@@ -281,9 +341,15 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
     fixed = [f"--handoff-epoch-us={epoch}", "--handoff-lease-us=50000",
              "--handoff-clock-error-us=1000", "--handoff-work-bound-us=5000"]
     write_json(directory / "settings.json", dict(backend=backend, workload=workload, repeat=repeat,
-               updates_per_writer=updates, writers=writers, outstanding_per_client=outstanding,
+               operations_per_writer=operations, updates_per_writer=operations * (mix or 100) // 100,
+               update_percent=100 if mix is None else mix,
+               preloaded_keys=SWEEP_KEYS if mix is not None else (1 if workload == "hot" else 1024),
+               writers=writers, outstanding_per_client=outstanding,
                total_outstanding=writer_count * outstanding, cohort_cap=cohort_cap, lock_hosts=(
                    [] if backend in NATIVE else replica_ids), memcached_port=cache_port,
+               tree_read_atomic_depth=4 if mix is not None else 1,
+               client_lock_read_atomic_depth=(4 if (backend == "declock" or
+                    (backend == "hamu" and mix is not None)) else None if backend in NATIVE else 1),
                lock_port=lock_port, ha_mu_epoch_us=epoch if backend == "hamu" else None))
     launch = "timeout --kill-after=5s 180s "
     processes = []
@@ -302,12 +368,15 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
         conf = shlex.quote(f"{parent}/memcached.conf")
         remote.command(node, f"mkdir -p {shlex.quote(scratch)} && "
                        f"printf '%s\\n' {shlex.quote(mem_ip)} {cache_port} > {conf}")
-        args = [f"--backend={backend}", f"--workload={workload}", f"--updates={updates}",
+        args = [f"--backend={backend}", f"--workload={workload}", f"--updates={operations}",
                 f"--writer={rank}", f"--node-id={node.id}", f"--cohort-cap={cohort_cap}",
                 *slots, *network]
+        if mix is not None:
+            args += ["--key-sweep=1", f"--update-percent={mix}"]
         if backend == "hamu":
             args += fixed
         env = ["env", f"SHERMAN_DEVICE={topo.device}", f"SHERMAN_IB_PORT={topo.ib_port}",
+               f"SHERMAN_DATA_DEPTH={4 if mix is not None else 1}",
                "stdbuf", "-oL", "-eL", deploy + "/build/lock_sherman_trial", *args]
         start(node, scratch, ["bash", "-c", f"cd {shlex.quote(scratch)} && exec {shlex.join(env)}"],
               memlock=3 * 1024 * 1024, wait=True)
@@ -338,6 +407,8 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
                 if backend == "hamu":
                     args += [*fixed, "--handoff-inflight-window=256", "--prepared-window=64",
                              "--handoff-batch-release-acks=1"]
+                    if mix is not None:
+                        args.append("--leader-read-atomic-depth=4")
                 start(node, path, args, memlock=540 * 1024)
         futures = []
         for rank, node in enumerate(writers):
@@ -366,24 +437,29 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
         if errors:
             (directory / "collection.log").write_text("\n".join(errors) + "\n")
     return dict(backend=backend, workload=workload, repeat=repeat + 1,
-                **summarize_trial(directory, workload, updates, writer_count, outstanding, cohort_cap))
+                **summarize_trial(directory, workload, operations, writer_count, outstanding,
+                                  cohort_cap, mix))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, required=True)
     clients = parser.add_mutually_exclusive_group()
-    clients.add_argument("--client-count", type=int, default=2,
+    clients.add_argument("--client-count", type=int,
                          help="select this many writer hosts from the topology (default: 2)")
     clients.add_argument("--writers", nargs="+", type=int, help="select explicit writer host IDs")
     parser.add_argument("--backend", action="append", choices=BACKENDS)
     parser.add_argument("--workload", action="append", choices=WORKLOADS)
-    parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--updates", type=int, default=100_000, help="updates per writer per trial")
-    parser.add_argument("--outstanding-per-client", type=int, default=1,
+    parser.add_argument("--repeats", type=int, help="repeats per setting (default: 3, or 1 for the latency sweep)")
+    parser.add_argument("--updates", type=int, help="operations per writer (default: 100000, or 40000 for the latency sweep)")
+    parser.add_argument("--outstanding-per-client", type=int,
                         help=f"concurrent update slots per client (1..{MAX_OUTSTANDING}, default: 1)")
     parser.add_argument("--cohort-cap", type=int, action="append",
                         help=f"updates per local cohort for HaMu and DecLock (0..{MAX_COHORT_CAP}); repeat to sweep")
+    parser.add_argument("--latency-sweep", action="store_true",
+                        help="sweep Sherman native, HaMu, and DecLock over Zipf update/search mixes")
+    parser.add_argument("--sweep-load", type=int, action="append", choices=SWEEP_LOADS,
+                        help="limit --latency-sweep to selected cluster-wide loads; repeat as needed")
     parser.add_argument("--first-port", type=int, default=28725)
     parser.add_argument("--compiler", help="C++ compiler on every build host (default: auto-detect)")
     parser.add_argument("--build-jobs", type=int, default=4,
@@ -402,36 +478,59 @@ def main():
     writer_limit = min(MAX_WRITERS, len(topo.clients))
     if writer_limit < 2:
         parser.error("the Sherman fixture needs at least two client hosts")
-    if args.writers is None and not 2 <= args.client_count <= writer_limit:
-        parser.error(f"--client-count must be between 2 and {writer_limit}")
-    writers = tuple(args.writers or topo.clients[:args.client_count])
-    if (not 2 <= len(writers) <= writer_limit or len(set(writers)) != len(writers) or
-            not set(writers).issubset(topo.clients)):
-        parser.error(f"select 2 to {writer_limit} distinct writer IDs from the topology clients")
-    caps = args.cohort_cap or [0]
-    if len(caps) != len(set(caps)) or any(not 0 <= cap <= MAX_COHORT_CAP for cap in caps):
-        parser.error(f"cohort caps must be distinct values in 0..{MAX_COHORT_CAP}")
-    backends = args.backend or [backend for backend in BACKENDS
-                                if not any(caps) or backend in COHORT_BACKENDS]
-    if any(caps) and set(backends) - COHORT_BACKENDS:
-        parser.error("positive cohort caps are supported by HaMu and DecLock")
-    workloads = args.workload or list(WORKLOADS)
-    if (len(backends) != len(set(backends)) or len(workloads) != len(set(workloads))
-            or not 1 <= args.repeats <= 100 or not 1 <= args.updates <= 10_000_000):
-        parser.error("invalid repeats, updates, or duplicate selections")
-    if not 1 <= args.outstanding_per_client <= min(MAX_OUTSTANDING, args.updates):
-        parser.error(f"--outstanding-per-client must be between 1 and {min(MAX_OUTSTANDING, args.updates)}")
+    repeats = args.repeats if args.repeats is not None else (1 if args.latency_sweep else 3)
+    operations = args.updates if args.updates is not None else (40_000 if args.latency_sweep else 100_000)
+    if not 1 <= repeats <= 100 or not 1 <= operations <= 10_000_000:
+        parser.error("invalid repeats or operation count")
+    if args.latency_sweep:
+        if any(flag is not None for flag in (args.writers, args.client_count, args.backend,
+                                             args.workload, args.cohort_cap, args.outstanding_per_client)):
+            parser.error("--latency-sweep sets the clients, backends, workload, slots, and cohort caps")
+        if writer_limit < max(SWEEP_CLIENTS):
+            parser.error("--latency-sweep needs ten client hosts")
+        writers = tuple(topo.clients[:max(SWEEP_CLIENTS)])
+        backends = SWEEP_BACKENDS
+        caps = [0, 16]
+        loads = args.sweep_load or SWEEP_LOADS
+        if len(loads) != len(set(loads)) or max(loads) // min(SWEEP_CLIENTS) > operations:
+            parser.error("sweep loads must be distinct and fit the per-host operation count")
+        cases = list(latency_plan(writers, loads, repeats, args.first_port))
+        plot_script = "plot_latency_sweep.py"
+    else:
+        if args.sweep_load:
+            parser.error("--sweep-load requires --latency-sweep")
+        count = args.client_count if args.client_count is not None else 2
+        if args.writers is None and not 2 <= count <= writer_limit:
+            parser.error(f"--client-count must be between 2 and {writer_limit}")
+        writers = tuple(args.writers or topo.clients[:count])
+        if (not 2 <= len(writers) <= writer_limit or len(set(writers)) != len(writers) or
+                not set(writers).issubset(topo.clients)):
+            parser.error(f"select 2 to {writer_limit} distinct writer IDs from the topology clients")
+        caps = args.cohort_cap or [0]
+        if len(caps) != len(set(caps)) or any(not 0 <= cap <= MAX_COHORT_CAP for cap in caps):
+            parser.error(f"cohort caps must be distinct values in 0..{MAX_COHORT_CAP}")
+        backends = args.backend or [backend for backend in BACKENDS if not any(caps) or backend in COHORT_BACKENDS]
+        if any(caps) and set(backends) - COHORT_BACKENDS:
+            parser.error("positive cohort caps are supported by HaMu and DecLock")
+        workloads = args.workload or list(WORKLOADS)
+        if len(backends) != len(set(backends)) or len(workloads) != len(set(workloads)):
+            parser.error("duplicate backend or workload")
+        outstanding = args.outstanding_per_client if args.outstanding_per_client is not None else 1
+        if not 1 <= outstanding <= min(MAX_OUTSTANDING, operations):
+            parser.error(f"--outstanding-per-client must be between 1 and {min(MAX_OUTSTANDING, operations)}")
+        cases = [Case(*entry, writers, outstanding)
+                 for entry in plan(backends, workloads, caps, repeats, args.first_port)]
+        plot_script = "plot_sherman.py"
     if args.build_jobs < 1 or args.build_timeout < 1:
         parser.error("build jobs and build timeout must be positive")
-    trial_count = args.repeats * len(backends) * len(workloads) * len(caps)
-    if not 1024 <= args.first_port or args.first_port + 2 * trial_count > 65536:
+    if not 1024 <= args.first_port or args.first_port + 2 * len(cases) > 65536:
         parser.error("trial ports do not fit")
-    trials = list(plan(backends, workloads, caps, args.repeats, args.first_port))
     if args.dry_run:
-        for backend, workload, cap, repeat, cache, lock in trials:
-            print(f"{repeat + 1:02d} {workload:7s} {backend:12s} writers={writers} "
-                  f"slots={len(writers) * args.outstanding_per_client} "
-                  f"updates/writer={args.updates} cohort-cap={cap} cache={cache} lock={lock}")
+        for case in cases:
+            print(f"{case.repeat + 1:02d} {case.workload:7s} {case.backend:12s} writers={case.writers} "
+                  f"slots={len(case.writers) * case.outstanding} update%={case.update_percent or 100} "
+                  f"operations/writer={operations} cohort-cap={case.cohort_cap} "
+                  f"cache={case.cache_port} lock={case.lock_port}")
         return
 
     (ROOT / "results").mkdir(exist_ok=True)
@@ -446,14 +545,16 @@ def main():
     meta = out / "metadata"
     meta.mkdir()
     shutil.copyfile(args.topology, meta / "topology.json")
-    shutil.copyfile(HERE / "plot_sherman.py", out / "plot_sherman.py")
+    shutil.copyfile(HERE / plot_script, out / plot_script)
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
     patch = hashlib.sha256((HERE / "upstream.patch").read_bytes()).hexdigest()
     write_json(meta / "source.json", {"lock": current, "lock_dirty": bool(dirty),
                "sherman": SHERMAN_REV, "cityhash": CITYHASH_REV, "sherman_patch_sha256": patch,
                "compiler": args.compiler, "writers": writers,
-               "outstanding_per_client": args.outstanding_per_client, "cohort_caps": caps,
+               "latency_sweep": args.latency_sweep, "operations_per_writer": operations,
+               "outstanding_per_client": None if args.latency_sweep else outstanding, "cohort_caps": caps,
+               "sweep_loads": sorted(loads) if args.latency_sweep else None,
                "build_jobs": args.build_jobs, "build_timeout": args.build_timeout})
     if dirty:
         (meta / "worktree.diff").write_text(subprocess.check_output(
@@ -479,11 +580,13 @@ def main():
               args.build_jobs, args.build_timeout)
         with (out / "summary.csv").open("w", newline="") as stream:
             writer = None
-            for backend, workload, cap, repeat, cache_port, lock_port in trials:
-                print(f"{repeat + 1:02d} {workload} {backend} cohort-cap={cap}", flush=True)
-                row = trial(remote, topo, writers, deploy, out, backend, workload, repeat,
-                            cache_port, lock_port, args.updates, args.outstanding_per_client, cap)
-                if layouts.setdefault(row["leaves"], row["layout"]) != row["layout"]:
+            for case in cases:
+                print(f"{case.repeat + 1:02d} {case.workload} {case.backend} "
+                      f"hosts={len(case.writers)} slots={len(case.writers) * case.outstanding} "
+                      f"update%={case.update_percent or 100} cohort-cap={case.cohort_cap}", flush=True)
+                row = trial(remote, topo, deploy, out, case, operations)
+                layout = (row["leaves"], row["layout"])
+                if layouts.setdefault(row["preloaded_keys"], layout) != layout:
                     raise ValueError("leaf layout changed between trials")
                 rows.append(row)
                 if writer is None:
@@ -491,7 +594,7 @@ def main():
                     writer.writeheader()
                 writer.writerow(row)
                 stream.flush()
-        subprocess.run([sys.executable, str(HERE / "plot_sherman.py"), str(out)], check=True)
+        subprocess.run([sys.executable, str(HERE / plot_script), str(out)], check=True)
     except BaseException as exc:
         write_json(meta / "status.json", {"valid_trials": len(rows), "error": str(exc)})
         raise

@@ -28,15 +28,18 @@ using lock::rdma::Transport;
 using DecLock = lock::exclusive::Client<lock::exclusive::Protocol::DecLock>;
 
 constexpr auto control_timeout = std::chrono::seconds(60);
+constexpr size_t sweep_locks = 1024;
+constexpr Key sweep_keys = 10'000;
 
 struct Settings {
     std::string backend, workload;
     size_t updates, slots, cohort_cap;
     unsigned writer, writer_count;
+    unsigned update_percent;
     std::vector<NodeId> replicas;
     lock::rdma::Config net;
     lock::ClientConfig client;
-    bool memory;
+    bool memory, key_sweep;
 };
 
 bool native(const std::string& name) { return name == "native" || name == "native-split"; }
@@ -48,6 +51,8 @@ Settings settings(const lock::Options& opt) {
     s.updates = opt.number("updates", 100'000);
     s.slots = opt.number("outstanding-per-client", 1);
     s.cohort_cap = opt.number("cohort-cap", 0);
+    s.key_sweep = opt.number("key-sweep", 0) == 1;
+    const auto update_percent = opt.number("update-percent", 100);
     const auto writer = opt.number("writer", 0);
     const auto writer_count = opt.number("writer-count", 2);
     s.memory = opt.number("memory", 0) == 1;
@@ -58,6 +63,11 @@ Settings settings(const lock::Options& opt) {
         throw std::invalid_argument("invalid Sherman workload");
     s.writer = writer;
     s.writer_count = writer_count;
+    if ((!s.key_sweep && update_percent != 100) ||
+        (s.key_sweep && (s.workload != "zipf" ||
+         (update_percent != 100 && update_percent != 50 && update_percent != 5))))
+        throw std::invalid_argument("invalid Sherman operation mix");
+    s.update_percent = update_percent;
     if (s.cohort_cap > sherman_trial::max_cohort_cap ||
         (s.cohort_cap && s.backend != "hamu" && s.backend != "declock"))
         throw std::invalid_argument("Sherman cohort cap must be 0..16 and requires HaMu or DecLock");
@@ -95,7 +105,7 @@ Settings settings(const lock::Options& opt) {
     client.replicas = s.replicas;
     client.external_work = true;
     client.outstanding = s.slots;
-    client.lock_count = s.workload == "hot" ? 1 : 64;
+    client.lock_count = s.key_sweep ? sweep_locks : s.workload == "hot" ? 1 : 64;
     client.mu_lanes = client.backend == lock::Backend::Cas ? 1 : 2;
     s.net.replication_lanes = client.mu_lanes;
     if (client.backend != lock::Backend::Cas)
@@ -107,6 +117,10 @@ Settings settings(const lock::Options& opt) {
         client.leader_only_markers = true;
         client.marker_batch = 16;
         client.batch_release_acks = true;
+        if (s.key_sweep) {
+            s.net.atomic_memory_node = s.replicas.front();
+            s.net.read_atomic_depth = 4;
+        }
         s.net.client_lane_peers.push_back(s.replicas[1]);
         s.net.recover_disconnects = true;
     }
@@ -272,10 +286,36 @@ std::vector<size_t> stream(const Settings& s, size_t leaves, unsigned writer) {
 
 using sherman_trial::LockWait;
 
-int64_t run_updates(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
-                    const std::vector<size_t>& picks, const std::vector<GlobalAddress>& leaves,
-                    const std::vector<Key>& representatives, std::vector<int64_t>& samples,
-                    size_t& borrowed) {
+struct Operation {
+    Key key;
+    bool update;
+};
+
+struct Placement {
+    GlobalAddress leaf;
+    lock::LockId lock;
+};
+
+std::vector<Operation> operation_stream(const Settings& s, const std::vector<Key>& representatives,
+                                        unsigned writer) {
+    const auto picks = stream(s, s.key_sweep ? sweep_keys : representatives.size(), writer);
+    std::vector<uint8_t> updates(s.updates);
+    std::fill_n(updates.begin(), s.updates * s.update_percent / 100, 1);
+    if (s.update_percent != 100) {
+        std::mt19937 rng(0xa27c ^ writer);
+        std::shuffle(updates.begin(), updates.end(), rng);
+    }
+    std::vector<Operation> operations;
+    operations.reserve(picks.size());
+    for (size_t i = 0; i < picks.size(); ++i)
+        operations.push_back({s.key_sweep ? picks[i] + 1 : representatives[picks[i]], updates[i] != 0});
+    return operations;
+}
+
+int64_t run_operations(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
+                       const std::vector<Operation>& operations, const std::vector<Placement>& placement,
+                       const std::vector<Value>& expected, size_t locks, std::vector<int64_t>& samples,
+                       size_t& borrowed) {
     const bool hot = s.workload == "hot";
     const bool use_native = native(s.backend);
     auto run_slot = [&](auto& adapter, size_t slot, CoroContext* context, auto&& wait) {
@@ -297,15 +337,26 @@ int64_t run_updates(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
                 lock.release();
             }
         };
-        for (size_t i = slot; i < picks.size(); i += s.slots) {
+        for (size_t i = slot; i < operations.size(); i += s.slots) {
             const auto begin = Clock::now();
-            current = picks[i];
-            const auto key = representatives[current];
-            const auto leaf = hot ? leaves[current] : tree.trial_leaf(key, true, context);
-            if (leaf != leaves[current])
-                throw std::runtime_error("Sherman leaf mapping changed during measurement");
-            tree.trial_increment(leaf, key, use_native, s.backend == "native-split",
-                                 acquire, release, context);
+            const auto [key, update] = operations[i];
+            if (update) {
+                const auto& target = placement[key];
+                current = target.lock;
+                const auto leaf = hot ? target.leaf : tree.trial_leaf(key, true, context);
+                if (leaf != target.leaf)
+                    throw std::runtime_error("Sherman leaf mapping changed during measurement");
+                tree.trial_increment(leaf, key, use_native, s.backend == "native-split",
+                                     acquire, release, context);
+            } else {
+                // A search can encounter an entry while its version is
+                // changing. Retry a transient miss for these preloaded keys.
+                Value value{};
+                for (unsigned retries = 0; !tree.search(key, value, context, slot); ++retries)
+                    if (retries == 63) throw std::runtime_error("Sherman search repeatedly missed a preloaded key");
+                if (!value || value > expected[key])
+                    throw std::runtime_error("Sherman search returned an invalid value");
+            }
             samples[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 Clock::now() - begin).count();
         }
@@ -327,7 +378,7 @@ int64_t run_updates(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
             }, measure, control_timeout);
     };
     if (s.cohort_cap) {
-        sherman_trial::LocalCohorts cohorts(lock, s.slots, leaves.size(), s.cohort_cap);
+        sherman_trial::LocalCohorts cohorts(lock, s.slots, locks, s.cohort_cap);
         const auto elapsed = run_concurrent(cohorts);
         borrowed = cohorts.borrowed();
         return elapsed;
@@ -341,7 +392,7 @@ void writer(const Settings& s) {
     dsm.registerThread();
     if (dsm.getMyNodeID() != s.writer)
         throw std::runtime_error("unexpected Sherman DSM placement");
-    const Key keys = hot ? 1 : 1024;
+    const Key keys = s.key_sweep ? sweep_keys : hot ? 1 : 1024;
     std::unique_ptr<Tree> fixture;
     if (s.writer == 0) {
         fixture = std::make_unique<Tree>(&dsm);
@@ -352,41 +403,47 @@ void writer(const Settings& s) {
     Tree& tree = *fixture;
 
     std::map<uint64_t, size_t> leaf_ids;
-    std::vector<GlobalAddress> leaves;
     std::vector<Key> representatives;
-    std::set<uint64_t> stripes;
+    std::map<uint64_t, lock::LockId> stripes;
+    std::vector<Placement> placement(keys + 1);
     uint64_t fingerprint = 14695981039346656037ull;
     for (Key key = 1; key <= keys; ++key) {
         auto leaf = tree.trial_leaf(key, !hot);
         const uint64_t address = leaf.val;
-        const auto [entry, fresh] = leaf_ids.emplace(address, leaves.size());
+        const auto [entry, fresh] = leaf_ids.emplace(address, representatives.size());
         if (leaf.nodeID != 0) throw std::runtime_error("Sherman data escaped DSM node zero");
         if (fresh) {
-            leaves.push_back(leaf);
             representatives.push_back(key);
-            if (!stripes.insert(tree.trial_lock_stripe(leaf)).second)
-                throw std::runtime_error("native lock stripes collide");
         }
+        const auto [stripe, new_stripe] = stripes.try_emplace(tree.trial_lock_stripe(leaf), stripes.size());
+        if (!s.key_sweep && fresh && !new_stripe)
+            throw std::runtime_error("native lock stripes collide");
+        // The sweep maps native hash collisions to the same external lock;
+        // all three backends therefore serialize the same updates.
+        const auto lock = s.key_sweep ? stripe->second : static_cast<lock::LockId>(entry->second);
+        placement[key] = {leaf, lock};
         fingerprint = (fingerprint ^ leaf.val) * 1099511628211ull;
-        fingerprint = (fingerprint ^ entry->second) * 1099511628211ull;
+        fingerprint = (fingerprint ^ lock) * 1099511628211ull;
     }
-    if (leaves.size() != (hot ? 1 : 37))
+    const auto leaves = representatives.size();
+    if (s.key_sweep ? (leaves < 2 || stripes.size() > sweep_locks) : leaves != (hot ? 1 : 37))
         throw std::runtime_error("unexpected number of Sherman leaves");
 
     std::vector<Value> expected(keys + 1, 1);
-    const auto picks = stream(s, leaves.size(), s.writer);
-    for (const auto id : picks) ++expected[representatives[id]];
+    const auto operations = operation_stream(s, representatives, s.writer);
+    for (const auto& op : operations)
+        if (op.update) ++expected[op.key];
     for (unsigned rank = 0; rank < s.writer_count; ++rank) {
         if (rank == s.writer) continue;
-        for (const auto id : stream(s, leaves.size(), rank))
-            ++expected[representatives[id]];
+        for (const auto& op : operation_stream(s, representatives, rank))
+            if (op.update) ++expected[op.key];
     }
 
     std::vector<int64_t> samples(s.updates);
     ExternalLock lock(s);
     size_t borrowed = 0;
-    const auto elapsed = run_updates(s, dsm, tree, lock, picks, leaves, representatives, samples,
-                                     borrowed);
+    const auto elapsed = run_operations(s, dsm, tree, lock, operations, placement,
+                                        expected, stripes.size(), samples, borrowed);
     lock.stop();
     dsm.barrier("sherman-finished");
     Value final_sum = 0;
@@ -397,12 +454,15 @@ void writer(const Settings& s) {
         final_sum += value;
     }
     std::ofstream output("samples.csv");
-    output << "update_ns\n";
-    for (const auto ns : samples) output << ns << '\n';
+    output << (s.key_sweep ? "operation,latency_ns\n" : "update_ns\n");
+    for (size_t i = 0; i < samples.size(); ++i) {
+        if (s.key_sweep) output << (operations[i].update ? "update," : "search,");
+        output << samples[i] << '\n';
+    }
     output.close();
     if (!output) throw std::runtime_error("write Sherman latency samples failed");
     std::cout << "SHERMAN_OK " << s.writer << ' ' << s.updates << ' ' << elapsed << ' '
-              << leaves.size() << ' ' << fingerprint << ' ' << final_sum << std::endl;
+              << leaves << ' ' << fingerprint << ' ' << final_sum << std::endl;
     if (s.cohort_cap) std::cout << "SHERMAN_COHORT " << s.cohort_cap << ' ' << borrowed << std::endl;
     dsm.barrier("sherman-verified");
 }

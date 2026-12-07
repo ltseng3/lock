@@ -5,14 +5,22 @@ GlobalAddress Tree::trial_leaf(Key key, bool lookup, CoroContext *ctx) {
   const int slot = ctx ? ctx->coro_id : 0;
   GlobalAddress address = get_root_ptr(ctx, slot);
   if (!lookup) return address;
-  SearchResult result{};
-  // The preloaded fixture has a single internal root. Its child is the target
-  // leaf. The timed path reads the leaf only after ownership is acquired.
-  if (!page_search(address, key, result, ctx, slot) || result.is_leaf ||
-      result.level != 1 || result.slibing != GlobalAddress::Null() ||
-      result.next_level == GlobalAddress::Null())
-    throw std::runtime_error("unexpected Sherman fixture topology");
-  return result.next_level;
+  // The fixture is static while timing. Follow internal nodes and stop at
+  // the parent so updates read the leaf under ownership.
+  for (size_t step = 0; step < 1024; ++step) {
+    SearchResult result{};
+    if (!page_search(address, key, result, ctx, slot) || result.is_leaf)
+      throw std::runtime_error("unexpected Sherman fixture topology");
+    if (result.slibing != GlobalAddress::Null()) {
+      address = result.slibing;
+      continue;
+    }
+    if (result.next_level == GlobalAddress::Null())
+      throw std::runtime_error("Sherman fixture internal node has no child");
+    if (result.level == 1) return result.next_level;
+    address = result.next_level;
+  }
+  throw std::runtime_error("Sherman fixture traversal exceeded tree height");
 }
 
 uint64_t Tree::trial_lock_stripe(GlobalAddress leaf) {

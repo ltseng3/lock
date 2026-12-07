@@ -42,6 +42,14 @@ int main(int argc, char** argv) {
         auto replicas = ids(opt.list("replicas"));
         auto clients = ids(opt.list("clients"));
         auto backend = lock::parse_backend(opt.require("backend"));
+        const auto leader_depth = opt.number("leader-read-atomic-depth", 1);
+        if (leader_depth < 1 || leader_depth > 16)
+            throw std::invalid_argument("leader read/atomic depth must be 1..16");
+        if (leader_depth > 1) {
+            if (replicas.empty()) throw std::invalid_argument("leader read/atomic depth needs a leader");
+            cfg.atomic_memory_node = replicas.front();
+            cfg.read_atomic_depth = static_cast<uint8_t>(leader_depth);
+        }
         const bool profile_requested = opt.number("profile-leader", 0) != 0;
         const auto gc = opt.number("handoff-gc", 0);
         if (gc > 1 || (gc && backend != lock::Backend::Handoff))

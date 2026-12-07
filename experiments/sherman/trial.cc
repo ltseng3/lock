@@ -30,7 +30,7 @@ constexpr auto control_timeout = std::chrono::seconds(60);
 struct Settings {
     std::string backend, workload;
     size_t updates;
-    unsigned writer;
+    unsigned writer, writer_count;
     std::vector<NodeId> replicas;
     lock::rdma::Config net;
     lock::ClientConfig client;
@@ -44,11 +44,15 @@ Settings settings(const lock::Options& opt) {
     s.backend = opt.require("backend");
     s.workload = opt.get("workload", "hot");
     s.updates = opt.number("updates", 100'000);
-    s.writer = opt.number("writer", 0);
+    const auto writer = opt.number("writer", 0);
+    const auto writer_count = opt.number("writer-count", 2);
     s.memory = opt.number("memory", 0) == 1;
     if ((s.workload != "hot" && s.workload != "uniform" && s.workload != "zipf") ||
-        !s.updates || s.updates > 10'000'000 || s.writer > 1)
+        !s.updates || s.updates > 10'000'000 ||
+        writer_count < 2 || writer_count > MAX_MACHINE || writer >= writer_count)
         throw std::invalid_argument("invalid Sherman workload");
+    s.writer = writer;
+    s.writer_count = writer_count;
     if (native(s.backend)) return s;
 
     const auto self = opt.number("node-id", 0);
@@ -67,15 +71,15 @@ Settings settings(const lock::Options& opt) {
         s.replicas.push_back(static_cast<NodeId>(value));
     }
     if (s.backend == "declock") {
-        if (s.replicas.size() != 1 || s.net.peers.size() != 3 ||
+        if (s.replicas.size() != 1 || s.net.peers.size() != s.writer_count + 1 ||
             (s.memory != (self == s.replicas.front())))
-            throw std::invalid_argument("DecLock requires a memory node and two writers");
+            throw std::invalid_argument("DecLock peer list must contain the memory node and all writers");
         s.net.atomic_memory_node = s.replicas.front();
         s.net.read_atomic_depth = 4;
         return s;
     }
-    if (s.memory || s.replicas.size() != 3)
-        throw std::invalid_argument("expected three external lock servers");
+    if (s.memory || s.replicas.size() != 3 || s.net.peers.size() != s.writer_count + 3)
+        throw std::invalid_argument("expected three external lock servers and all writers");
     auto& client = s.client;
     client.backend = lock::parse_backend(s.backend == "hamu" ? "handoff" : s.backend);
     client.self = s.net.self;
@@ -122,7 +126,7 @@ void declock_memory(const Settings& s) {
             if (e.kind != CompletionKind::Receive || e.message.sender != e.peer ||
                 lock::message_kind(e.message) != kind || !arrived.insert(e.peer).second)
                 throw std::runtime_error("invalid DecLock memory barrier");
-            return arrived.size() == 2;
+            return arrived.size() == s.writer_count;
         });
         for (const auto peer : arrived)
             net.send(peer, lock::message(kind, s.net.self), kind == Kind::Stop ? 2 : 1);
@@ -131,7 +135,7 @@ void declock_memory(const Settings& s) {
     wait_events(net, events, [&](const Completion& e) {
         if (e.kind != CompletionKind::Send)
             throw std::runtime_error("unexpected DecLock barrier completion");
-        return e.work_id == 2 && ++sent == 2;
+        return e.work_id == 2 && ++sent == s.writer_count;
     });
 }
 
@@ -145,7 +149,8 @@ public:
         if (s.backend == "declock") {
             using namespace lock::exclusive;
             declock_ = std::make_unique<DecLock>(*net_, s.replicas.front(), 1,
-                                                Layout(Protocol::DecLock, 2), 0, 1, true);
+                                                Layout(Protocol::DecLock, s.writer_count),
+                                                0, 1, true);
             barrier(Kind::Ready);
         } else {
             replicated_ = std::make_unique<lock::ClientEngine>(*net_, s.client);
@@ -221,7 +226,7 @@ std::vector<size_t> stream(const Settings& s, size_t leaves, unsigned writer) {
 
 void writer(const Settings& s) {
     const bool hot = s.workload == "hot";
-    DSM& dsm = *DSM::getInstance(DSMConfig(CacheConfig(1), 2, 1));
+    DSM& dsm = *DSM::getInstance(DSMConfig(CacheConfig(1), s.writer_count, 1));
     dsm.registerThread();
     if (dsm.getMyNodeID() != s.writer)
         throw std::runtime_error("unexpected Sherman DSM placement");
@@ -260,8 +265,11 @@ void writer(const Settings& s) {
     std::vector<Value> expected(keys + 1, 1);
     const auto picks = stream(s, leaves.size(), s.writer);
     for (const auto id : picks) ++expected[representatives[id]];
-    for (const auto id : stream(s, leaves.size(), 1 - s.writer))
-        ++expected[representatives[id]];
+    for (unsigned rank = 0; rank < s.writer_count; ++rank) {
+        if (rank == s.writer) continue;
+        for (const auto id : stream(s, leaves.size(), rank))
+            ++expected[representatives[id]];
+    }
 
     std::vector<int64_t> samples(s.updates);
     ExternalLock lock(s);

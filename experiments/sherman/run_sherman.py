@@ -30,6 +30,7 @@ CITYHASH_REV = "f5dc54147fcce12cefd16548c8e760d68ac04226"
 BACKENDS = ("native", "native-split", "cas", "mu", "hamu", "declock")
 WORKLOADS = ("hot", "uniform", "zipf")
 NATIVE = {"native", "native-split"}
+MAX_WRITERS = 10  # MAX_MACHINE in the Sherman patch.
 
 
 def write_json(path, value):
@@ -179,17 +180,20 @@ def initialize_cache(host, port):
                   lambda reply: reply.readline() == b"STORED\r\n")
 
 
-def wait_for_first_writer(host, port):
+def wait_for_writer_count(host, port, count):
+    expected = f"{count}\r\n".encode()
+
     def joined(reply):
         header = reply.readline()
-        return header.startswith(b"VALUE serverNum ") and reply.readline() == b"1\r\n"
+        return header.startswith(b"VALUE serverNum ") and reply.readline() == expected
+
     cache_command(host, port, b"get serverNum\r\n", joined)
 
 
-def summarize_trial(directory, workload, updates):
+def summarize_trial(directory, workload, updates, writer_count):
     messages = []
     samples = []
-    for writer in range(2):
+    for writer in range(writer_count):
         log = (directory / f"writer-{writer}.log").read_text()
         markers = [line.split() for line in log.splitlines() if line.startswith("SHERMAN_OK ")]
         if len(markers) != 1:
@@ -208,12 +212,13 @@ def summarize_trial(directory, workload, updates):
         messages.append(values)
     leaves = 1 if workload == "hot" else 37
     keys = 1 if workload == "hot" else 1024
-    if (messages[0][3:] != messages[1][3:] or messages[0][3] != leaves or
-            messages[0][5] != keys + updates * 2):
+    total_updates = updates * writer_count
+    layout = messages[0][4]
+    if any(message[3:] != (leaves, layout, keys + total_updates) for message in messages):
         raise ValueError("writers disagree on the leaf layout or final values")
     elapsed = max(message[2] for message in messages)
     samples.sort()
-    return {"updates": updates * 2, "leaves": leaves, "layout": messages[0][4],
+    return {"clients": writer_count, "updates": total_updates, "leaves": leaves, "layout": layout,
             "elapsed_ns": elapsed, "updates_per_second": len(samples) * 1e9 / elapsed,
             "update_p99_us": samples[math.ceil(.99 * len(samples)) - 1] / 1000}
 
@@ -233,6 +238,7 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
     locks = 1 if workload == "hot" else 64
     network = [f"--peers={peers}", f"--tcp-port={lock_port}", f"--ib-port={topo.ib_port}",
                f"--device={topo.device}", "--replicas=" + ",".join(map(str, replica_ids))]
+    writer_count = len(writers)
     fixed = [f"--handoff-epoch-us={epoch}", "--handoff-lease-us=50000",
              "--handoff-clock-error-us=1000", "--handoff-work-bound-us=5000"]
     write_json(directory / "settings.json", dict(backend=backend, workload=workload, repeat=repeat,
@@ -241,7 +247,7 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
                lock_port=lock_port, ha_mu_epoch_us=epoch if backend == "hamu" else None))
     launch = "timeout --kill-after=5s 180s "
     processes = []
-    pool = ThreadPoolExecutor(max_workers=2)
+    pool = ThreadPoolExecutor(max_workers=writer_count)
 
     def start(node, scratch, argv, *, log=None, memlock=None, wait=False):
         command = launch + shlex.join(argv)
@@ -257,7 +263,8 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
         remote.command(node, f"mkdir -p {shlex.quote(scratch)} && "
                        f"printf '%s\\n' {shlex.quote(mem_ip)} {cache_port} > {conf}")
         args = [f"--backend={backend}", f"--workload={workload}", f"--updates={updates}",
-                f"--writer={rank}", f"--node-id={node.id}", *network]
+                f"--writer={rank}", f"--writer-count={writer_count}", f"--node-id={node.id}",
+                *network]
         if backend == "hamu":
             args += fixed
         env = ["env", f"SHERMAN_DEVICE={topo.device}", f"SHERMAN_IB_PORT={topo.ib_port}",
@@ -275,7 +282,8 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
             path = f"{folder}/locks"
             processes.append((memory, path, f"lock-{leader}.log"))
             start(memory, path, [deploy + "/build/lock_sherman_trial", "--backend=declock",
-                                 "--memory=1", f"--node-id={leader}", *network],
+                                 "--memory=1", f"--writer-count={writer_count}",
+                                 f"--node-id={leader}", *network],
                   memlock=256 * 1024)
         elif backend not in NATIVE:
             for replica in replica_ids:
@@ -292,11 +300,13 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
                     args += [*fixed, "--handoff-inflight-window=256", "--prepared-window=64",
                              "--handoff-batch-release-acks=1"]
                 start(node, path, args, memlock=540 * 1024)
-        processes += [(topo.by_id(node), f"{folder}/writer-{rank}/run", f"writer-{rank}.log")
-                      for rank, node in enumerate(writers)]
-        futures = [pool.submit(run_writer, 0)]
-        wait_for_first_writer(mem_ip, cache_port)
-        futures.append(pool.submit(run_writer, 1))
+        futures = []
+        for rank, node in enumerate(writers):
+            processes.append((topo.by_id(node), f"{folder}/writer-{rank}/run", f"writer-{rank}.log"))
+            futures.append(pool.submit(run_writer, rank))
+            # Sherman allocates DSM ranks in registration order.
+            if rank + 1 < writer_count:
+                wait_for_writer_count(mem_ip, cache_port, rank + 1)
         for future in as_completed(futures):
             future.result()
         for rank, node in enumerate(writers):
@@ -317,13 +327,16 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
         if errors:
             (directory / "collection.log").write_text("\n".join(errors) + "\n")
     return dict(backend=backend, workload=workload, repeat=repeat + 1,
-                **summarize_trial(directory, workload, updates))
+                **summarize_trial(directory, workload, updates, writer_count))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topology", type=Path, required=True)
-    parser.add_argument("--writers", nargs=2, type=int)
+    clients = parser.add_mutually_exclusive_group()
+    clients.add_argument("--client-count", type=int, default=2,
+                         help="select this many writer hosts from the topology (default: 2)")
+    clients.add_argument("--writers", nargs="+", type=int, help="select explicit writer host IDs")
     parser.add_argument("--backend", action="append", choices=BACKENDS)
     parser.add_argument("--workload", action="append", choices=WORKLOADS)
     parser.add_argument("--repeats", type=int, default=3)
@@ -339,9 +352,15 @@ def main():
     topo = Topology.load(args.topology)
     if len(topo.replicas) != 3:
         parser.error("the Sherman fixture requires three configured replica hosts")
-    writers = tuple(args.writers or topo.clients[:2])
-    if len(set(writers)) != 2 or not set(writers).issubset(topo.clients):
-        parser.error("select two distinct writer IDs from the topology clients")
+    writer_limit = min(MAX_WRITERS, len(topo.clients))
+    if writer_limit < 2:
+        parser.error("the Sherman fixture needs at least two client hosts")
+    if args.writers is None and not 2 <= args.client_count <= writer_limit:
+        parser.error(f"--client-count must be between 2 and {writer_limit}")
+    writers = tuple(args.writers or topo.clients[:args.client_count])
+    if (not 2 <= len(writers) <= writer_limit or len(set(writers)) != len(writers) or
+            not set(writers).issubset(topo.clients)):
+        parser.error(f"select 2 to {writer_limit} distinct writer IDs from the topology clients")
     backends = args.backend or list(BACKENDS)
     workloads = args.workload or list(WORKLOADS)
     if (len(backends) != len(set(backends)) or len(workloads) != len(set(workloads))

@@ -1,7 +1,16 @@
 diff --git a/include/Common.h b/include/Common.h
-index 84abe83..15c4c98 100644
+index 84abe83..63f1f73 100644
 --- a/include/Common.h
 +++ b/include/Common.h
+@@ -27,7 +27,7 @@
+ #define STRUCT_OFFSET(type, field)                                             \
+   (char *)&((type *)(0))->field - (char *)((type *)(0))
+
+-#define MAX_MACHINE 8
++#define MAX_MACHINE 10
+
+ #define ADD_ROUND(x, n) ((x) = ((x) + 1) % (n))
+
 @@ -38,7 +38,7 @@
  #define RAW_RECV_CQ_COUNT 128
 

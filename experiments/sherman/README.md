@@ -8,7 +8,7 @@ one application thread per host.
 
 ## CloudLab
 
-Use an InfiniBand allocation with two writer hosts and three lock hosts. The
+Use an InfiniBand allocation with 2–10 writer hosts and three lock hosts. The
 commands below use the checked-in [Apt13 topology](../topologies/apt13.json).
 For another allocation, use a topology JSON with its SSH endpoints and
 InfiniBand addresses. Run on the node identified by controller_node_id.
@@ -26,7 +26,7 @@ For manual setup on Ubuntu 20.04, install these on every build host:
 
     sudo apt-get install cmake make g++-10 libibverbs-dev
 
-Install these on both writers and the first replica when running DecLock:
+Install these on each writer and on the first replica when running DecLock:
 
     sudo apt-get install libmemcached-dev libboost-coroutine-dev libboost-system-dev
 
@@ -58,8 +58,9 @@ On the controller, start with a base check:
       --workload hot --updates 10000 --repeats 1
 
 The first two client IDs are selected as writers by default. Use
---writers ID0 ID1 to choose others. Writer 0 joins first and hosts the
-preloaded tree. The first lock host runs a fresh memcached process for each
+`--client-count N` to take the first N client IDs, or `--writers ID0 ID1 ...`
+to select explicit IDs. Writer 0 joins first and hosts the preloaded tree
+at every client count. The first lock host runs a fresh memcached process for each
 trial and hosts the DecLock ring when selected. CAS uses the existing
 three-host shard mapping. Mu and HaMu use three replicas and two lanes. DecLock
 uses one lock host, successor prefetch, and read/atomic depth 4. There is one

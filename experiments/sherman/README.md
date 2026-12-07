@@ -8,11 +8,12 @@ one application thread per host.
 
 ## CloudLab
 
-Use an InfiniBand allocation with two writer hosts and three lock hosts. Create
-a topology JSON in the format of [apt13.json](../topologies/apt13.json) with the
-allocation's SSH endpoints and InfiniBand addresses. Run on the node identified
-by controller_node_id. The controller needs Git, rsync, Python 3, and
-Matplotlib. Writer hosts and the first lock host need a C++20 compiler (GCC 10
+Use an InfiniBand allocation with two writer hosts and three lock hosts. The
+commands below use the checked-in [Apt13 topology](../topologies/apt13.json).
+For another allocation, use a topology JSON with its SSH endpoints and
+InfiniBand addresses. Run on the node identified by controller_node_id.
+The controller needs Git, rsync, Python 3, and Matplotlib. Writer hosts and
+the first lock host need a C++20 compiler (GCC 10
 or later), CMake, make, libibverbs development headers, Boost coroutine and
 system, and libmemcached development headers. Remaining lock hosts need the
 same compiler, CMake, make, and libibverbs development files. Install
@@ -20,6 +21,11 @@ memcached on the first lock host. For example, on the writer hosts and first
 lock host on Ubuntu:
 
     sudo apt-get install cmake make g++-10 libibverbs-dev libboost-coroutine-dev libboost-system-dev libmemcached-dev memcached
+
+The runner checks C++20 support on each build host before staging sources.
+It tries the default compiler and then available versioned GCC compilers
+and Clang. Use `--compiler g++-10` to select that compiler on every build
+host. Each host's selection and version are archived.
 
 The runner uses the repo's memlock helper. Writers need at least 3 GiB of
 registered-memory allowance and corresponding RAM. It stages the sources and
@@ -37,7 +43,7 @@ Print the plan without contacting CloudLab:
 On the controller, start with a base check:
 
     python3 -u experiments/sherman/run_sherman.py \
-      --topology /path/to/cloudlab.json --compiler g++-10 \
+      --topology experiments/topologies/apt13.json \
       --backend native --backend declock --backend hamu \
       --workload hot --updates 10000 --repeats 1
 
@@ -53,7 +59,7 @@ updates of existing records and makes no structural changes while timing.
 For the full figure, omit the backend, workload, update, and repeat filters:
 
     python3 -u experiments/sherman/run_sherman.py \
-      --topology /path/to/cloudlab.json --compiler g++-10
+      --topology experiments/topologies/apt13.json
 
 This gives 54 trials, with 100,000 updates per writer, the same seeded streams
 per backend, and three rotated repeats. The hot workload skips lookup. Both

@@ -51,7 +51,44 @@ def plan(backends, workloads, repeats, port):
                 port += 2
 
 
+def select_compilers(remote, nodes, requested, metadata):
+    candidates = [requested] if requested else ["g++", *[f"g++-{i}" for i in range(16, 9, -1)],
+                                                "clang++"]
+    probe = shlex.quote((ROOT / "cmake/check_cxx20.cc").read_text())
+    command = f"""
+for candidate in {shlex.join(candidates)}; do
+    executable=$(command -v -- "$candidate") || continue
+    if error=$(printf '%s' {probe} | "$executable" -std=c++2a -x c++ -fsyntax-only - 2>&1); then
+        printf 'SHERMAN_COMPILER=%s\\n' "$executable"
+        "$executable" --version
+        exit 0
+    fi
+    printf '%s: %s\\n' "$executable" "$error" >&2
+done
+echo 'No selected compiler can build C++20. Install g++-10 or newer (Ubuntu 20.04: sudo apt-get install g++-10), or pass --compiler with an available compiler.' >&2
+exit 1
+"""
+
+    def select(node):
+        log = metadata / f"compiler-{node.id}.log"
+        try:
+            output = remote.command(node, command, operation="Sherman C++20 compiler check")
+        except (RuntimeError, TimeoutError) as exc:
+            log.write_text(str(exc) + "\n")
+            raise
+        log.write_text(output)
+        for line in output.splitlines():
+            if line.startswith("SHERMAN_COMPILER="):
+                return line.split("=", 1)[1]
+        raise RuntimeError(f"compiler check on node {node.id} returned no compiler")
+
+    return remote.parallel(nodes, select)
+
+
 def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata):
+    compilers = select_compilers(remote, tuple(node for node in nodes
+                                              if node.id in fixtures or node.id in servers),
+                                 compiler, metadata)
     with TemporaryDirectory(prefix="sherman-sources-", dir=ROOT / "results") as temporary:
         source = Path(temporary)
         checked_out(source / "sherman", "https://github.com/thustorage/Sherman.git",
@@ -65,23 +102,26 @@ def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata):
             remote.deploy(node, ROOT, deploy)
             directory = shlex.quote(deploy)
             commands = [f"cd {directory}"]
+            if node.id in compilers:
+                cxx = shlex.quote(compilers[node.id])
+                configure = (f"CXX={cxx} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "
+                             "-DLOCK_BUILD_TESTS=OFF")
             if node.id in fixtures:
                 remote.deploy(node, source / "sherman", deploy + "/upstream-sherman")
                 remote.deploy(node, source / "cityhash", deploy + "/upstream-cityhash")
                 commands += [
-                    f"(cd upstream-cityhash && CXX={shlex.quote(compiler)} "
-                    f"./configure --disable-shared --prefix={directory}/cityhash && "
-                    "make -j 4 && make install)",
-                    f"CXX={shlex.quote(compiler)} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "
+                    f"(cd upstream-cityhash && CXX={cxx} ./configure --disable-shared && "
+                    f"{cxx} -O2 -I. -Isrc -c src/city.cc -o city.o && "
+                    "ar rcs libcityhash.a city.o)",
+                    f"{configure} "
                     f"-DLOCK_SHERMAN_SOURCE={directory}/upstream-sherman "
-                    f"-DCMAKE_PREFIX_PATH={directory}/cityhash",
+                    f"-DSHERMAN_CITYHASH_INCLUDE={directory}/upstream-cityhash/src "
+                    f"-DSHERMAN_CITYHASH_LIBRARY={directory}/upstream-cityhash/libcityhash.a",
                     "cmake --build build --target lock_sherman_trial -j 4",
                     "sha256sum build/lock_sherman_trial",
                 ]
             elif node.id in servers:
-                commands += [
-                    f"CXX={shlex.quote(compiler)} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release",
-                ]
+                commands.append(configure)
             if node.id in servers:
                 commands += ["cmake --build build --target lock_server -j 4",
                              "sha256sum build/lock_server"]
@@ -265,7 +305,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--updates", type=int, default=100_000, help="updates per writer per trial")
     parser.add_argument("--first-port", type=int, default=28725)
-    parser.add_argument("--compiler", default="g++")
+    parser.add_argument("--compiler", help="C++ compiler on every build host (default: auto-detect)")
     parser.add_argument("--identity")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dry-run", action="store_true")

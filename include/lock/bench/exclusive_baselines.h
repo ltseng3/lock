@@ -146,6 +146,7 @@ public:
     }
 
     bool owns(size_t slot) const { return workers_.at(slot).phase == Phase::Held; }
+    bool idle(size_t slot) const { return workers_.at(slot).phase == Phase::Idle; }
     void release_external(size_t slot) {
         if (!external_work_ || !owns(slot))
             throw std::logic_error("external release without ownership");

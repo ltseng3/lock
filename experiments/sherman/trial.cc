@@ -1,4 +1,5 @@
 #include "Tree.h"
+#include "update_slots.h"
 
 #include "lock/bench/client.h"
 #include "lock/bench/exclusive_baselines.h"
@@ -29,7 +30,7 @@ constexpr auto control_timeout = std::chrono::seconds(60);
 
 struct Settings {
     std::string backend, workload;
-    size_t updates;
+    size_t updates, slots;
     unsigned writer, writer_count;
     std::vector<NodeId> replicas;
     lock::rdma::Config net;
@@ -44,11 +45,13 @@ Settings settings(const lock::Options& opt) {
     s.backend = opt.require("backend");
     s.workload = opt.get("workload", "hot");
     s.updates = opt.number("updates", 100'000);
+    s.slots = opt.number("outstanding-per-client", 1);
     const auto writer = opt.number("writer", 0);
     const auto writer_count = opt.number("writer-count", 2);
     s.memory = opt.number("memory", 0) == 1;
     if ((s.workload != "hot" && s.workload != "uniform" && s.workload != "zipf") ||
         !s.updates || s.updates > 10'000'000 ||
+        !s.slots || s.slots > define::kMaxCoro || s.slots > s.updates ||
         writer_count < 2 || writer_count > MAX_MACHINE || writer >= writer_count)
         throw std::invalid_argument("invalid Sherman workload");
     s.writer = writer;
@@ -64,6 +67,7 @@ Settings settings(const lock::Options& opt) {
     s.net.tcp_port = port;
     s.net.ib_port = ib_port;
     s.net.device = opt.get("device");
+    s.net.receive_depth = std::max<size_t>(128, 2 * s.slots);
     s.net.peers = lock::rdma::parse_peers(opt.require("peers"));
     for (const auto &id : opt.list("replicas")) {
         const auto value = std::stoul(id);
@@ -85,6 +89,7 @@ Settings settings(const lock::Options& opt) {
     client.self = s.net.self;
     client.replicas = s.replicas;
     client.external_work = true;
+    client.outstanding = s.slots;
     client.lock_count = s.workload == "hot" ? 1 : 64;
     client.mu_lanes = client.backend == lock::Backend::Cas ? 1 : 2;
     s.net.replication_lanes = client.mu_lanes;
@@ -148,8 +153,8 @@ public:
         net_->connect();
         if (s.backend == "declock") {
             using namespace lock::exclusive;
-            declock_ = std::make_unique<DecLock>(*net_, s.replicas.front(), 1,
-                                                Layout(Protocol::DecLock, s.writer_count),
+            declock_ = std::make_unique<DecLock>(*net_, s.replicas.front(), s.slots,
+                                                Layout(Protocol::DecLock, s.writer_count * s.slots),
                                                 0, 1, true);
             barrier(Kind::Ready);
         } else {
@@ -177,6 +182,38 @@ public:
                 declock_->handle(e);
                 return declock_->active() == 0;
             });
+            declock_->clear_finished();
+        }
+    }
+
+    void submit(size_t slot, lock::LockId key) {
+        if (replicated_) replicated_->submit_external(slot, key);
+        if (declock_) declock_->submit(slot, key, Clock::now());
+    }
+
+    bool owns(size_t slot) const {
+        return replicated_ ? replicated_->external_owned(slot) : declock_->owns(slot);
+    }
+
+    bool idle(size_t slot) const {
+        return replicated_ ? replicated_->external_idle(slot) : declock_->idle(slot);
+    }
+
+    void enter(size_t slot) {
+        if (replicated_) replicated_->enter_external(slot);
+    }
+
+    void finish(size_t slot) {
+        if (replicated_) replicated_->finish_external(slot);
+        if (declock_) declock_->release_external(slot);
+    }
+
+    void poll() {
+        if (replicated_) replicated_->poll_external();
+        if (declock_) {
+            net_->poll_into(events_);
+            for (const auto& event : events_) declock_->handle(event);
+            declock_->drain_local();
             declock_->clear_finished();
         }
     }
@@ -222,6 +259,59 @@ std::vector<size_t> stream(const Settings& s, size_t leaves, unsigned writer) {
                         cumulative.begin());
     }
     return picks;
+}
+
+using sherman_trial::LockWait;
+
+int64_t run_updates(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
+                    const std::vector<size_t>& picks, const std::vector<GlobalAddress>& leaves,
+                    const std::vector<Key>& representatives, std::vector<int64_t>& samples) {
+    const bool hot = s.workload == "hot";
+    const bool use_native = native(s.backend);
+    auto run_slot = [&](size_t slot, CoroContext* context, auto&& wait) {
+        size_t current = 0;
+        const std::function<void()> acquire = [&] {
+            if (context) {
+                lock.submit(slot, current);
+                wait(LockWait::Acquire);
+                lock.enter(slot);
+            } else {
+                lock.acquire(current);
+            }
+        };
+        const std::function<void()> release = [&] {
+            if (context) {
+                lock.finish(slot);
+                wait(LockWait::Release);
+            } else {
+                lock.release();
+            }
+        };
+        for (size_t i = slot; i < picks.size(); i += s.slots) {
+            const auto begin = Clock::now();
+            current = picks[i];
+            const auto key = representatives[current];
+            const auto leaf = hot ? leaves[current] : tree.trial_leaf(key, true, context);
+            if (leaf != leaves[current])
+                throw std::runtime_error("Sherman leaf mapping changed during measurement");
+            tree.trial_increment(leaf, key, use_native, s.backend == "native-split",
+                                 acquire, release, context);
+            samples[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - begin).count();
+        }
+    };
+    auto measure = [&](auto&& run) {
+        dsm.barrier("sherman-start");
+        const auto start = Clock::now();
+        run();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    };
+    if (s.slots == 1) {
+        return measure([&] { run_slot(0, nullptr, [](LockWait) {}); });
+    }
+
+    return sherman_trial::run_slots(s.slots, use_native, dsm, tree, lock,
+                                    run_slot, measure, control_timeout);
 }
 
 void writer(const Settings& s) {
@@ -273,25 +363,7 @@ void writer(const Settings& s) {
 
     std::vector<int64_t> samples(s.updates);
     ExternalLock lock(s);
-    size_t current = 0;
-    const std::function<void()> acquire = [&] { lock.acquire(current); };
-    const std::function<void()> release = [&] { lock.release(); };
-    dsm.barrier("sherman-start");
-    const auto start = Clock::now();
-    for (size_t i = 0; i < picks.size(); ++i) {
-        const auto begin = Clock::now();
-        current = picks[i];
-        const auto key = representatives[current];
-        const auto leaf = hot ? leaves[current] : tree.trial_leaf(key, true);
-        if (leaf != leaves[current])
-            throw std::runtime_error("Sherman leaf mapping changed during measurement");
-        tree.trial_increment(leaf, key, native(s.backend), s.backend == "native-split",
-                             acquire, release);
-        samples[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            Clock::now() - begin).count();
-    }
-    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        Clock::now() - start).count();
+    const auto elapsed = run_updates(s, dsm, tree, lock, picks, leaves, representatives, samples);
     lock.stop();
     dsm.barrier("sherman-finished");
     Value final_sum = 0;

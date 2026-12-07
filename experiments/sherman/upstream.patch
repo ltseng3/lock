@@ -1,5 +1,5 @@
 diff --git a/include/Common.h b/include/Common.h
-index 84abe83..63f1f73 100644
+index 84abe83..a2d2295 100644
 --- a/include/Common.h
 +++ b/include/Common.h
 @@ -27,7 +27,7 @@
@@ -20,6 +20,15 @@ index 84abe83..63f1f73 100644
 
  #define APP_MESSAGE_NR 96
 
+@@ -95,7 +95,7 @@ constexpr uint64_t kNumOfLock = kLockChipMemSize / sizeof(uint64_t);
+ // level of tree
+ constexpr uint64_t kMaxLevelOfTree = 7;
+
+-constexpr uint16_t kMaxCoro = 8;
++constexpr uint16_t kMaxCoro = 128;
+ constexpr int64_t kPerCoroRdmaBuf = 128 * 1024;
+
+ constexpr uint8_t kMaxHandOverTime = 8;
 diff --git a/include/HugePageAlloc.h b/include/HugePageAlloc.h
 index 2213184..8ad1009 100644
 --- a/include/HugePageAlloc.h
@@ -83,22 +92,41 @@ index 5a465c7..e7024bd 100644
 
  //// specified
 diff --git a/include/Tree.h b/include/Tree.h
-index 0b4fe8f..53b85d0 100644
+index 0b4fe8f..80d0f9b 100644
 --- a/include/Tree.h
 +++ b/include/Tree.h
-@@ -62,6 +62,12 @@ public:
+@@ -62,6 +62,14 @@ public:
    void index_cache_statistics();
    void clear_statistics();
 
-+  GlobalAddress trial_leaf(Key key, bool lookup);
++  GlobalAddress trial_leaf(Key key, bool lookup, CoroContext *ctx = nullptr);
 +  uint64_t trial_lock_stripe(GlobalAddress leaf);
++  bool trial_local_waiter(uint64_t &slot);
 +  void trial_increment(GlobalAddress leaf, Key key, bool native, bool split,
 +                       const std::function<void()> &acquire,
-+                       const std::function<void()> &release);
++                       const std::function<void()> &release,
++                       CoroContext *ctx = nullptr);
 +
  private:
    DSM *dsm;
    uint64_t tree_id;
+diff --git a/src/DSM.cpp b/src/DSM.cpp
+index 8cbaf02..755c944 100644
+--- a/src/DSM.cpp
++++ b/src/DSM.cpp
+@@ -516,8 +516,7 @@ uint64_t DSM::poll_rdma_cq(int count) {
+ bool DSM::poll_rdma_cq_once(uint64_t &wr_id) {
+   ibv_wc wc;
+   int res = pollOnce(iCon->cq, 1, &wc);
+-
++  if (!res) return false;
+   wr_id = wc.wr_id;
+-
+-  return res == 1;
+-}
+\ No newline at end of file
++  return true;
++}
 diff --git a/src/DirectoryConnection.cpp b/src/DirectoryConnection.cpp
 index 0522ca1..fb2d0da 100644
 --- a/src/DirectoryConnection.cpp
@@ -118,6 +146,41 @@ index 0522ca1..fb2d0da 100644
                                              this->lockSize, &ctx);
      this->lockLKey = lockMR->lkey;
    }
+diff --git a/src/ThreadConnection.cpp b/src/ThreadConnection.cpp
+index ed3f762..2407cc9 100644
+--- a/src/ThreadConnection.cpp
++++ b/src/ThreadConnection.cpp
+@@ -2,13 +2,18 @@
+
+ #include "Connection.h"
+
++#include <stdexcept>
++
+ ThreadConnection::ThreadConnection(uint16_t threadID, void *cachePool,
+                                    uint64_t cacheSize, uint32_t machineNR,
+                                    RemoteConnection *remoteInfo)
+     : threadID(threadID), remoteInfo(remoteInfo) {
+   createContext(&ctx);
+
+-  cq = ibv_create_cq(ctx.ctx, RAW_RECV_CQ_COUNT, NULL, NULL, 0);
++  // A benchmark coroutine has one completion pending and can post two WRs
++  // for a native record write followed by unlock.
++  cq = ibv_create_cq(ctx.ctx, 2 * define::kMaxCoro, NULL, NULL, 0);
++  if (!cq) throw std::runtime_error("Sherman data CQ creation failed");
+   // rpc_cq = cq;
+   rpc_cq = ibv_create_cq(ctx.ctx, RAW_RECV_CQ_COUNT, NULL, NULL, 0);
+
+@@ -22,7 +27,9 @@ ThreadConnection::ThreadConnection(uint16_t threadID, void *cachePool,
+   for (int i = 0; i < NR_DIRECTORY; ++i) {
+     data[i] = new ibv_qp *[machineNR];
+     for (size_t k = 0; k < machineNR; ++k) {
+-      createQueuePair(&data[i][k], IBV_QPT_RC, cq, &ctx);
++      if (!createQueuePair(&data[i][k], IBV_QPT_RC, cq, &ctx,
++                           2 * define::kMaxCoro))
++        throw std::runtime_error("Sherman data QP creation failed");
+     }
+   }
+ }
 diff --git a/src/Tree.cpp b/src/Tree.cpp
 index a0c7273..9cc7cb3 100644
 --- a/src/Tree.cpp
@@ -129,10 +192,10 @@ index a0c7273..9cc7cb3 100644
 +
 +#include "sherman_trial_tree.inc"
 diff --git a/src/rdma/Operation.cpp b/src/rdma/Operation.cpp
-index 8d66ce1..0de8a16 100644
+index 8d66ce1..9901d44 100644
 --- a/src/rdma/Operation.cpp
 +++ b/src/rdma/Operation.cpp
-@@ -1,29 +1,18 @@
+@@ -1,45 +1,28 @@
  #include "Rdma.h"
 +#include <stdexcept>
 
@@ -172,7 +235,28 @@ index 8d66ce1..0de8a16 100644
    return count;
  }
 
-@@ -68,19 +57,6 @@ static inline void fillSgeWr(ibv_sge &sg, ibv_recv_wr &wr, uint64_t source,
+ int pollOnce(ibv_cq *cq, int pollNumber, struct ibv_wc *wc) {
+   int count = ibv_poll_cq(cq, pollNumber, wc);
+-  if (count <= 0) {
+-    return 0;
+-  }
+-  if (wc->status != IBV_WC_SUCCESS) {
+-    Debug::notifyError("Failed status %s (%d) for wr_id %d",
+-                       ibv_wc_status_str(wc->status), wc->status,
+-                       (int)wc->wr_id);
+-    return -1;
+-  } else {
+-    return count;
+-  }
++  if (count < 0) throw std::runtime_error("Sherman CQ polling failed");
++  for (int i = 0; i < count; ++i)
++    if (wc[i].status != IBV_WC_SUCCESS)
++      throw std::runtime_error(ibv_wc_status_str(wc[i].status));
++  return count;
+ }
+
+ static inline void fillSgeWr(ibv_sge &sg, ibv_send_wr &wr, uint64_t source,
+@@ -68,19 +51,6 @@ static inline void fillSgeWr(ibv_sge &sg, ibv_recv_wr &wr, uint64_t source,
    wr.num_sge = 1;
  }
 
@@ -192,7 +276,7 @@ index 8d66ce1..0de8a16 100644
  // for UD and DC
  bool rdmaSend(ibv_qp *qp, uint64_t source, uint64_t size, uint32_t lkey,
                ibv_ah *ah, uint32_t remoteQPN /* remote dct_number */,
-@@ -253,32 +229,18 @@ bool rdmaFetchAndAdd(ibv_qp *qp, uint64_t source, uint64_t dest, uint64_t add,
+@@ -253,32 +223,18 @@ bool rdmaFetchAndAdd(ibv_qp *qp, uint64_t source, uint64_t dest, uint64_t add,
  bool rdmaFetchAndAddBoundary(ibv_qp *qp, uint64_t source, uint64_t dest,
                               uint64_t add, uint32_t lkey, uint32_t remoteRKey,
                               uint64_t boundary, bool singal, uint64_t wr_id) {
@@ -236,7 +320,7 @@ index 8d66ce1..0de8a16 100644
    return true;
  }
 
-@@ -316,35 +278,9 @@ bool rdmaCompareAndSwap(ibv_qp *qp, uint64_t source, uint64_t dest,
+@@ -316,35 +272,9 @@ bool rdmaCompareAndSwap(ibv_qp *qp, uint64_t source, uint64_t dest,
  bool rdmaCompareAndSwapMask(ibv_qp *qp, uint64_t source, uint64_t dest,
                              uint64_t compare, uint64_t swap, uint32_t lkey,
                              uint32_t remoteRKey, uint64_t mask, bool singal) {
@@ -275,6 +359,13 @@ index 8d66ce1..0de8a16 100644
  }
 
 
+@@ -478,4 +408,4 @@ bool rdmaWriteCas(ibv_qp *qp, const RdmaOpRegion &write_ror,
+     return false;
+   }
+   return true;
+-}
+\ No newline at end of file
++}
 diff --git a/src/rdma/Resource.cpp b/src/rdma/Resource.cpp
 index a9343f2..ecc691b 100644
 --- a/src/rdma/Resource.cpp

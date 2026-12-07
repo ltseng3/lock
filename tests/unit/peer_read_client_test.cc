@@ -620,6 +620,45 @@ struct ClientEngineTestAccess {
         require(retirement.offset == handoff_marker_offset(net.memory_bytes(), order.value, true));
     }
 
+    static void test_external_independent_slots() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000'000, 0};
+        cfg.external_work = true;
+        cfg.outstanding = 2;
+        cfg.leader_only_markers = true;
+        ClientEngine e(net, cfg);
+        posted.clear();
+        pending_completions.push_back(receive(message(Kind::Ready, 1)));
+        e.start_external();
+
+        e.submit_external(0, 7);
+        const auto first = last(rdma::CompletionKind::Send).message;
+        e.submit_external(1, 9);
+        const auto second = last(rdma::CompletionKind::Send).message;
+        auto order = message(Kind::Order, 1, second.lock_id, second.request);
+        order.value = 1;
+        pending_completions.push_back(receive(order));
+        e.poll_external();
+        require(!e.external_owned(0) && e.external_owned(1) && writes() == 0);
+        e.enter_external(1);
+
+        pending_completions.push_back(receive(message(Kind::Order, 1, first.lock_id, first.request)));
+        e.poll_external();
+        require(e.external_owned(0) && e.external_owned(1) && writes() == 0);
+        e.enter_external(0);
+        e.finish_external(1);
+        e.poll_external();
+        require(e.external_owned(0) && e.external_idle(1) && writes() == 1);
+        require(last(rdma::CompletionKind::Write).inline_value == second.request);
+        e.finish_external(0);
+        e.poll_external();
+        require(e.external_idle(0) && e.external_idle(1) && writes() == 2);
+        require(last(rdma::CompletionKind::Write).inline_value == first.request);
+    }
+
     static void test_fixed_batched_release_acks() {
         rdma::Config nc;
         nc.self = 5;
@@ -871,6 +910,7 @@ struct ClientEngineTestAccess {
         test_stalled_follower_markers_do_not_block_leader();
         test_leader_only_markers_follow_promotion();
         test_external_fixed_deadline_ownership();
+        test_external_independent_slots();
         test_fixed_batched_release_acks();
         test_reader_cohort_drains_before_handoff();
         test_reader_cohort_cap_and_writer_fifo();

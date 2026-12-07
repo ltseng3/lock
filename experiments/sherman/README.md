@@ -64,8 +64,19 @@ at every client count. The first lock host runs a fresh memcached process for ea
 trial and hosts the DecLock ring when selected. CAS uses the existing
 three-host shard mapping. Mu and HaMu use three replicas and two lanes. DecLock
 uses one lock host, successor prefetch, and read/atomic depth 4. There is one
-update in flight per writer and no borrowing. The trial measures healthy-path
-updates of existing records and makes no structural changes while timing.
+update slot per writer by default. The trial measures healthy-path updates
+of existing records and makes no structural changes while timing.
+
+Use `--outstanding-per-client` to run up to 128 update slots per writer with
+one coroutine progress loop per host. On Apt13, ten writers give a maximum
+of 1,280 configured slots. Both the leaf write and lock release must finish
+before a slot is reused. First validate a lower-concurrency run, then vary
+only this setting to compare offered concurrency:
+
+    python3 -u experiments/sherman/run_sherman.py \
+      --topology experiments/topologies/apt13.json --client-count 10 \
+      --outstanding-per-client 16 --backend native --backend declock --backend hamu \
+      --workload zipf --repeats 1
 
 For the full figure, omit the backend, workload, update, and repeat filters:
 

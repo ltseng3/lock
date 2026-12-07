@@ -34,8 +34,10 @@ def plot(directory):
     counts = {len(group) for group in groups.values()}
     updates = {int(row["updates"]) for row in rows}
     clients = {int(row.get("clients", 2)) for row in rows}
-    if len(counts) != 1 or 0 in counts or len(updates) != 1 or len(clients) != 1:
-        raise ValueError("plot requires matched trial, update, and client counts")
+    outstanding = {int(row.get("outstanding_per_client", 1)) for row in rows}
+    if (len(counts) != 1 or 0 in counts or len(updates) != 1 or len(clients) != 1
+            or len(outstanding) != 1):
+        raise ValueError("plot requires matched trial, update, client, and slot counts")
 
     fig, axes = plt.subplots(1, 2, figsize=(12.8, 4.8))
     width = min(.75 / len(backends), .25)
@@ -72,7 +74,8 @@ def plot(directory):
     repeat = next(iter(counts))
     fig.suptitle("Sherman performance by workload", x=.08, ha="left", weight="bold", fontsize=16)
     fig.text(.08, .87, f"{repeat} rotated trial(s) per configuration · "
-                      f"{next(iter(clients))} client hosts · {next(iter(updates)):,} updates per trial")
+                      f"{next(iter(clients))} clients × {next(iter(outstanding))} slots · "
+                      f"{next(iter(updates)):,} updates per trial")
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(.075, .85),
                ncol=min(len(backends), 6), frameon=False)

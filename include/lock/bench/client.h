@@ -44,11 +44,16 @@ class ClientEngine {
 public:
     ClientEngine(rdma::Transport& net, ClientConfig cfg);
     void run();
-    // One synchronous application operation per client. The caller must
-    // finish its data accesses before releasing ownership.
+    // The caller must finish its data accesses before releasing ownership.
     void start_external();
     void acquire_external(LockId key);
     void release_external();
+    void submit_external(size_t slot, LockId key);
+    bool external_owned(size_t slot) const;
+    bool external_idle(size_t slot) const;
+    void enter_external(size_t slot);
+    void finish_external(size_t slot);
+    void poll_external();
     void stop_external();
 private:
     // Hardware-free event-order regression tests drive the real client state machine.
@@ -87,6 +92,7 @@ private:
         bool read_pending = false;
         Clock::time_point begun{};
         Clock::time_point acquired{};
+        uint64_t external_begin_ns = 0;
     };
     struct Awaited {
         size_t slot;
@@ -192,7 +198,6 @@ private:
     LatencySamples latency_samples_;
     std::vector<rdma::Completion> external_completions_;
     bool external_started_ = false;
-    uint64_t external_begin_ns_ = 0;
     void start_barrier(std::vector<rdma::Completion>& completions);
     void wait_external(Phase phase, bool stopping = false);
     WorkId track(size_t slot, Purpose purpose);

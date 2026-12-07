@@ -132,8 +132,24 @@ setup_node() {
     printf 'CXX=%s\n' "$compiler"
 }
 
+install_sherman_packages() {
+    local package
+    local missing=()
+    for package in "$@"; do
+        if ! dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+            missing+=("$package")
+        fi
+    done
+    apt_install "${missing[@]}"
+}
+
 case "${1:-}" in
     --build|--runtime) setup_node "$1" ;;
+    --sherman-build)
+        setup_node --build
+        install_sherman_packages libmemcached-dev libboost-coroutine-dev libboost-system-dev
+        ;;
+    --sherman-cache) install_sherman_packages memcached ;;
     --plots)
         if ! python=$(plot_python "$2"); then
             apt_install python3-matplotlib python3-numpy
@@ -141,5 +157,5 @@ case "${1:-}" in
         fi
         printf 'PYTHON=%s\n' "$python"
         ;;
-    *) fail "expected --build, --runtime, or --plots PYTHON" ;;
+    *) fail "expected --build, --runtime, --sherman-build, --sherman-cache, or --plots PYTHON" ;;
 esac

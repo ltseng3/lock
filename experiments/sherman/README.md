@@ -17,10 +17,20 @@ the first lock host need a C++20 compiler (GCC 10
 or later), CMake, make, libibverbs development headers, Boost coroutine and
 system, and libmemcached development headers. Remaining lock hosts need the
 same compiler, CMake, make, and libibverbs development files. Install
-memcached on the first lock host. For example, on the writer hosts and first
-lock host on Ubuntu:
+memcached on the first lock host. On Ubuntu or Debian, add `--bootstrap`
+to let the runner install the missing build and memcached packages on the
+participating hosts. This requires root or noninteractive sudo. Install
+Git, rsync, Python, and Matplotlib on the controller before running.
 
-    sudo apt-get install cmake make g++-10 libibverbs-dev libboost-coroutine-dev libboost-system-dev libmemcached-dev memcached
+For manual setup on Ubuntu 20.04, install these on every build host:
+
+    sudo apt-get install cmake make g++-10 libibverbs-dev
+
+Install these on both writers and the first replica when running DecLock:
+
+    sudo apt-get install libmemcached-dev libboost-coroutine-dev libboost-system-dev
+
+On the first replica, also install `memcached`.
 
 The runner checks C++20 support on each build host before staging sources.
 It tries the default compiler and then available versioned GCC compilers

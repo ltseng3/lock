@@ -85,6 +85,30 @@ exit 1
     return remote.parallel(nodes, select)
 
 
+def bootstrap(remote, nodes, fixtures, servers, cache_host, metadata):
+    script = (ROOT / "experiments/bootstrap_cloudlab.sh").read_text()
+
+    def setup(node):
+        modes = []
+        if node.id in fixtures:
+            modes.append("--sherman-build")
+        elif node.id in servers:
+            modes.append("--build")
+        if node.id == cache_host:
+            modes.append("--sherman-cache")
+        command = " && ".join(shlex.join(["bash", "-c", script, "cloudlab-bootstrap", mode])
+                              for mode in modes)
+        log = metadata / f"bootstrap-{node.id}.log"
+        try:
+            output = remote.command(node, command, timeout=900, operation="Sherman dependency setup")
+        except (RuntimeError, TimeoutError) as exc:
+            log.write_text(str(exc) + "\n")
+            raise
+        log.write_text(output)
+
+    remote.parallel(nodes, setup)
+
+
 def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata):
     compilers = select_compilers(remote, tuple(node for node in nodes
                                               if node.id in fixtures or node.id in servers),
@@ -306,6 +330,8 @@ def main():
     parser.add_argument("--updates", type=int, default=100_000, help="updates per writer per trial")
     parser.add_argument("--first-port", type=int, default=28725)
     parser.add_argument("--compiler", help="C++ compiler on every build host (default: auto-detect)")
+    parser.add_argument("--bootstrap", action="store_true",
+                        help="install missing Ubuntu/Debian build and memcached packages (requires sudo -n)")
     parser.add_argument("--identity")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dry-run", action="store_true")
@@ -358,12 +384,18 @@ def main():
     fixtures = set(writers)
     if "declock" in backends:
         fixtures.add(topo.replicas[0])
-    active = servers | fixtures | {topo.replicas[0]}
+    cache_host = topo.replicas[0]
+    active = tuple(topo.by_id(node) for node in sorted(servers | fixtures | {cache_host}))
     rows = []
     layouts = {}
     try:
-        stage(remote, tuple(topo.by_id(node) for node in sorted(active)), fixtures, servers,
-              deploy, args.compiler, meta)
+        if args.bootstrap:
+            print("Checking CloudLab packages on participating hosts", flush=True)
+            bootstrap(remote, active, fixtures, servers, cache_host, meta)
+        remote.command(topo.by_id(cache_host),
+                       "command -v memcached || { echo 'Install memcached on this node or rerun with --bootstrap.' >&2; exit 1; }",
+                       operation="Sherman memcached check")
+        stage(remote, active, fixtures, servers, deploy, args.compiler, meta)
         with (out / "summary.csv").open("w", newline="") as stream:
             writer = None
             for backend, workload, repeat, cache_port, lock_port in trials:

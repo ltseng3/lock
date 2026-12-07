@@ -48,15 +48,28 @@ if(LOCK_WITH_RDMA)
       if(NOT SHERMAN_CITYHASH_INCLUDE OR NOT SHERMAN_CITYHASH_LIBRARY)
         message(FATAL_ERROR "CityHash is required for the Sherman benchmark")
       endif()
+      find_path(SHERMAN_MEMCACHED_INCLUDE libmemcached/memcached.h)
+      find_library(SHERMAN_MEMCACHED_LIBRARY memcached)
+      if(NOT SHERMAN_MEMCACHED_INCLUDE OR NOT SHERMAN_MEMCACHED_LIBRARY)
+        message(FATAL_ERROR "Sherman requires libmemcached headers and library. On Ubuntu, install libmemcached-dev on this build host.")
+      endif()
+      find_path(SHERMAN_BOOST_INCLUDE boost/coroutine/all.hpp)
+      find_library(SHERMAN_BOOST_COROUTINE_LIBRARY boost_coroutine)
+      find_library(SHERMAN_BOOST_SYSTEM_LIBRARY boost_system)
+      if(NOT SHERMAN_BOOST_INCLUDE OR NOT SHERMAN_BOOST_COROUTINE_LIBRARY OR NOT SHERMAN_BOOST_SYSTEM_LIBRARY)
+        message(FATAL_ERROR "Sherman requires Boost Coroutine and System. On Ubuntu, install libboost-coroutine-dev and libboost-system-dev on this build host.")
+      endif()
       file(GLOB_RECURSE SHERMAN_SOURCES CONFIGURE_DEPENDS "${LOCK_SHERMAN_SOURCE}/src/*.cpp")
       add_library(sherman_fixture STATIC ${SHERMAN_SOURCES})
       target_compile_definitions(sherman_fixture PUBLIC BOOST_COROUTINES_NO_DEPRECATION_WARNING)
       target_include_directories(sherman_fixture PRIVATE experiments/sherman)
       target_include_directories(sherman_fixture SYSTEM PUBLIC
                                  "${LOCK_SHERMAN_SOURCE}/include" "${VERBS_INCLUDE_DIR}"
-                                 "${SHERMAN_CITYHASH_INCLUDE}")
+                                 "${SHERMAN_CITYHASH_INCLUDE}" "${SHERMAN_MEMCACHED_INCLUDE}"
+                                 "${SHERMAN_BOOST_INCLUDE}")
       target_link_libraries(sherman_fixture PUBLIC "${SHERMAN_CITYHASH_LIBRARY}"
-                            boost_system boost_coroutine memcached
+                            "${SHERMAN_BOOST_SYSTEM_LIBRARY}" "${SHERMAN_BOOST_COROUTINE_LIBRARY}"
+                            "${SHERMAN_MEMCACHED_LIBRARY}"
                             "${VERBS_LIBRARY}" Threads::Threads)
       add_executable(lock_sherman_trial experiments/sherman/trial.cc)
       target_link_libraries(lock_sherman_trial PRIVATE lock_bench sherman_fixture)

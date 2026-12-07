@@ -644,6 +644,11 @@ struct ClientEngineTestAccess {
         e.poll_external();
         require(!e.external_owned(0) && e.external_owned(1) && writes() == 0);
         e.enter_external(1);
+        require(e.can_borrow_external(1));
+        const auto deadline = e.ops_[1].deadline_ns;
+        e.ops_[1].deadline_ns = HandoffDeadline::now();
+        require(!e.can_borrow_external(1));
+        e.ops_[1].deadline_ns = deadline;
 
         pending_completions.push_back(receive(message(Kind::Order, 1, first.lock_id, first.request)));
         e.poll_external();

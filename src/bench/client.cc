@@ -807,7 +807,7 @@ void ClientEngine::release_external() {
     wait_external(Phase::Idle);
 }
 
-void ClientEngine::finish_external(size_t slot) {
+void ClientEngine::check_external_completion(size_t slot) const {
     if (!external_started_ || !external_owned(slot))
         throw std::logic_error("external release without ownership");
     if (cfg_.deadline.enabled()) {
@@ -816,6 +816,16 @@ void ClientEngine::finish_external(size_t slot) {
         if (!begin || now < begin || now - begin > cfg_.deadline.work_ns)
             throw std::runtime_error("external work overran its configured lease bound");
     }
+}
+
+bool ClientEngine::can_borrow_external(size_t slot) const {
+    check_external_completion(slot);
+    return !cfg_.deadline.enabled() ||
+           cfg_.deadline.can_start(HandoffDeadline::now(), ops_.at(slot).deadline_ns);
+}
+
+void ClientEngine::finish_external(size_t slot) {
+    check_external_completion(slot);
     release(slot);
 }
 

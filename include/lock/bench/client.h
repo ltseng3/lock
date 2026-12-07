@@ -52,6 +52,7 @@ public:
     bool external_owned(size_t slot) const;
     bool external_idle(size_t slot) const;
     void enter_external(size_t slot);
+    bool can_borrow_external(size_t slot) const;
     void finish_external(size_t slot);
     void poll_external();
     void stop_external();
@@ -200,6 +201,7 @@ private:
     bool external_started_ = false;
     void start_barrier(std::vector<rdma::Completion>& completions);
     void wait_external(Phase phase, bool stopping = false);
+    void check_external_completion(size_t slot) const;
     WorkId track(size_t slot, Purpose purpose);
     void submit(size_t slot);
     void submit_remote(size_t slot);

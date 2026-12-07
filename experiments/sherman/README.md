@@ -86,6 +86,22 @@ only this setting to compare offered concurrency:
       --outstanding-per-client 16 --backend native --backend declock --backend hamu \
       --workload zipf --repeats 1
 
+For a HaMu and DecLock cohort sweep at the same load:
+
+    python3 -u experiments/sherman/run_sherman.py \
+      --topology experiments/topologies/apt13.json --client-count 10 \
+      --build-jobs 2 --outstanding-per-client 32 \
+      --backend declock --backend hamu --workload uniform --workload zipf \
+      --cohort-cap 0 --cohort-cap 1 --cohort-cap 4 --cohort-cap 16 --repeats 3
+
+Cap 0 bypasses the shared application-level cohort queue. Cap 1 queues
+same-host writers per leaf and serves one update per remote grant. Caps above
+1 let waiting local writers reuse the grant for serial updates of that leaf.
+The cap includes the first update. A cohort releases early when its local queue
+empties or, for HaMu, when the current lease lacks time for another update.
+The sweep builds once and records the number of locally borrowed updates in
+`summary.csv`, with a separate workload plot for each cap.
+
 For the full figure, omit the backend, workload, update, and repeat filters:
 
     python3 -u experiments/sherman/run_sherman.py \

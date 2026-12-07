@@ -30,8 +30,10 @@ CITYHASH_REV = "f5dc54147fcce12cefd16548c8e760d68ac04226"
 BACKENDS = ("native", "native-split", "cas", "mu", "hamu", "declock")
 WORKLOADS = ("hot", "uniform", "zipf")
 NATIVE = {"native", "native-split"}
+COHORT_BACKENDS = {"hamu", "declock"}
 MAX_WRITERS = 10  # MAX_MACHINE in the Sherman patch.
 MAX_OUTSTANDING = 128  # kMaxCoro in the Sherman patch.
+MAX_COHORT_CAP = 16  # max_cohort_cap in local_cohorts.h.
 
 
 def write_json(path, value):
@@ -44,13 +46,15 @@ def checked_out(root, url, revision):
                    check=True)
 
 
-def plan(backends, workloads, repeats, port):
+def plan(backends, workloads, caps, repeats, port):
     for repeat in range(repeats):
         shift = repeat % len(backends)
+        cap_shift = repeat % len(caps)
         for workload in workloads:
-            for backend in backends[shift:] + backends[:shift]:
-                yield backend, workload, repeat, port, port + 1
-                port += 2
+            for cap in caps[cap_shift:] + caps[:cap_shift]:
+                for backend in backends[shift:] + backends[:shift]:
+                    yield backend, workload, cap, repeat, port, port + 1
+                    port += 2
 
 
 def select_compilers(remote, nodes, requested, metadata):
@@ -208,9 +212,10 @@ def wait_for_writer_count(host, port, count):
     cache_command(host, port, b"get serverNum\r\n", joined)
 
 
-def summarize_trial(directory, workload, updates, writer_count, outstanding=1):
+def summarize_trial(directory, workload, updates, writer_count, outstanding=1, cohort_cap=0):
     messages = []
     samples = []
+    borrowed = 0
     for writer in range(writer_count):
         log = (directory / f"writer-{writer}.log").read_text()
         markers = [line.split() for line in log.splitlines() if line.startswith("SHERMAN_OK ")]
@@ -219,6 +224,16 @@ def summarize_trial(directory, workload, updates, writer_count, outstanding=1):
         values = tuple(map(int, markers[0][1:]))
         if len(values) != 6 or values[:2] != (writer, updates) or values[2] <= 0:
             raise ValueError(f"invalid result from writer {writer}")
+        if cohort_cap:
+            cohort = [line.split()[1:] for line in log.splitlines()
+                      if line.startswith("SHERMAN_COHORT ")]
+            if len(cohort) != 1 or len(cohort[0]) != 2:
+                raise ValueError(f"missing cohort result from writer {writer}")
+            cap, count = map(int, cohort[0])
+            min_grants = (updates + cohort_cap - 1) // cohort_cap
+            if cap != cohort_cap or not 0 <= count <= updates - min_grants:
+                raise ValueError(f"invalid cohort result from writer {writer}")
+            borrowed += count
         with (directory / f"samples-{writer}.csv").open(newline="") as stream:
             reader = csv.DictReader(stream)
             if reader.fieldnames != ["update_ns"]:
@@ -238,14 +253,17 @@ def summarize_trial(directory, workload, updates, writer_count, outstanding=1):
     samples.sort()
     return {"clients": writer_count, "outstanding_per_client": outstanding,
             "total_outstanding": writer_count * outstanding,
+            "cohort_cap": cohort_cap, "cohort_borrowed_updates": borrowed,
             "updates": total_updates, "leaves": leaves, "layout": layout,
             "elapsed_ns": elapsed, "updates_per_second": len(samples) * 1e9 / elapsed,
             "update_p99_us": samples[math.ceil(.99 * len(samples)) - 1] / 1000}
 
 
 def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_port, lock_port,
-          updates, outstanding):
+          updates, outstanding, cohort_cap):
     name = f"{repeat + 1:02d}-{workload}-{backend}"
+    if cohort_cap:
+        name += f"-c{cohort_cap}"
     directory = out / "trials" / name
     directory.mkdir(parents=True)
     folder = f"{deploy}/runs/{name}"
@@ -264,7 +282,7 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
              "--handoff-clock-error-us=1000", "--handoff-work-bound-us=5000"]
     write_json(directory / "settings.json", dict(backend=backend, workload=workload, repeat=repeat,
                updates_per_writer=updates, writers=writers, outstanding_per_client=outstanding,
-               total_outstanding=writer_count * outstanding, lock_hosts=(
+               total_outstanding=writer_count * outstanding, cohort_cap=cohort_cap, lock_hosts=(
                    [] if backend in NATIVE else replica_ids), memcached_port=cache_port,
                lock_port=lock_port, ha_mu_epoch_us=epoch if backend == "hamu" else None))
     launch = "timeout --kill-after=5s 180s "
@@ -285,7 +303,8 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
         remote.command(node, f"mkdir -p {shlex.quote(scratch)} && "
                        f"printf '%s\\n' {shlex.quote(mem_ip)} {cache_port} > {conf}")
         args = [f"--backend={backend}", f"--workload={workload}", f"--updates={updates}",
-                f"--writer={rank}", f"--node-id={node.id}", *slots, *network]
+                f"--writer={rank}", f"--node-id={node.id}", f"--cohort-cap={cohort_cap}",
+                *slots, *network]
         if backend == "hamu":
             args += fixed
         env = ["env", f"SHERMAN_DEVICE={topo.device}", f"SHERMAN_IB_PORT={topo.ib_port}",
@@ -347,7 +366,7 @@ def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_p
         if errors:
             (directory / "collection.log").write_text("\n".join(errors) + "\n")
     return dict(backend=backend, workload=workload, repeat=repeat + 1,
-                **summarize_trial(directory, workload, updates, writer_count, outstanding))
+                **summarize_trial(directory, workload, updates, writer_count, outstanding, cohort_cap))
 
 
 def main():
@@ -363,6 +382,8 @@ def main():
     parser.add_argument("--updates", type=int, default=100_000, help="updates per writer per trial")
     parser.add_argument("--outstanding-per-client", type=int, default=1,
                         help=f"concurrent update slots per client (1..{MAX_OUTSTANDING}, default: 1)")
+    parser.add_argument("--cohort-cap", type=int, action="append",
+                        help=f"updates per local cohort for HaMu and DecLock (0..{MAX_COHORT_CAP}); repeat to sweep")
     parser.add_argument("--first-port", type=int, default=28725)
     parser.add_argument("--compiler", help="C++ compiler on every build host (default: auto-detect)")
     parser.add_argument("--build-jobs", type=int, default=4,
@@ -387,7 +408,13 @@ def main():
     if (not 2 <= len(writers) <= writer_limit or len(set(writers)) != len(writers) or
             not set(writers).issubset(topo.clients)):
         parser.error(f"select 2 to {writer_limit} distinct writer IDs from the topology clients")
-    backends = args.backend or list(BACKENDS)
+    caps = args.cohort_cap or [0]
+    if len(caps) != len(set(caps)) or any(not 0 <= cap <= MAX_COHORT_CAP for cap in caps):
+        parser.error(f"cohort caps must be distinct values in 0..{MAX_COHORT_CAP}")
+    backends = args.backend or [backend for backend in BACKENDS
+                                if not any(caps) or backend in COHORT_BACKENDS]
+    if any(caps) and set(backends) - COHORT_BACKENDS:
+        parser.error("positive cohort caps are supported by HaMu and DecLock")
     workloads = args.workload or list(WORKLOADS)
     if (len(backends) != len(set(backends)) or len(workloads) != len(set(workloads))
             or not 1 <= args.repeats <= 100 or not 1 <= args.updates <= 10_000_000):
@@ -396,14 +423,15 @@ def main():
         parser.error(f"--outstanding-per-client must be between 1 and {min(MAX_OUTSTANDING, args.updates)}")
     if args.build_jobs < 1 or args.build_timeout < 1:
         parser.error("build jobs and build timeout must be positive")
-    if not 1024 <= args.first_port or args.first_port + 2 * args.repeats * len(backends) * len(workloads) > 65536:
+    trial_count = args.repeats * len(backends) * len(workloads) * len(caps)
+    if not 1024 <= args.first_port or args.first_port + 2 * trial_count > 65536:
         parser.error("trial ports do not fit")
-    trials = list(plan(backends, workloads, args.repeats, args.first_port))
+    trials = list(plan(backends, workloads, caps, args.repeats, args.first_port))
     if args.dry_run:
-        for backend, workload, repeat, cache, lock in trials:
+        for backend, workload, cap, repeat, cache, lock in trials:
             print(f"{repeat + 1:02d} {workload:7s} {backend:12s} writers={writers} "
                   f"slots={len(writers) * args.outstanding_per_client} "
-                  f"updates/writer={args.updates} cache={cache} lock={lock}")
+                  f"updates/writer={args.updates} cohort-cap={cap} cache={cache} lock={lock}")
         return
 
     (ROOT / "results").mkdir(exist_ok=True)
@@ -425,7 +453,7 @@ def main():
     write_json(meta / "source.json", {"lock": current, "lock_dirty": bool(dirty),
                "sherman": SHERMAN_REV, "cityhash": CITYHASH_REV, "sherman_patch_sha256": patch,
                "compiler": args.compiler, "writers": writers,
-               "outstanding_per_client": args.outstanding_per_client,
+               "outstanding_per_client": args.outstanding_per_client, "cohort_caps": caps,
                "build_jobs": args.build_jobs, "build_timeout": args.build_timeout})
     if dirty:
         (meta / "worktree.diff").write_text(subprocess.check_output(
@@ -451,10 +479,10 @@ def main():
               args.build_jobs, args.build_timeout)
         with (out / "summary.csv").open("w", newline="") as stream:
             writer = None
-            for backend, workload, repeat, cache_port, lock_port in trials:
-                print(f"{repeat + 1:02d} {workload} {backend}", flush=True)
+            for backend, workload, cap, repeat, cache_port, lock_port in trials:
+                print(f"{repeat + 1:02d} {workload} {backend} cohort-cap={cap}", flush=True)
                 row = trial(remote, topo, writers, deploy, out, backend, workload, repeat,
-                            cache_port, lock_port, args.updates, args.outstanding_per_client)
+                            cache_port, lock_port, args.updates, args.outstanding_per_client, cap)
                 if layouts.setdefault(row["leaves"], row["layout"]) != row["layout"]:
                     raise ValueError("leaf layout changed between trials")
                 rows.append(row)

@@ -1,4 +1,5 @@
 #include "Tree.h"
+#include "local_cohorts.h"
 #include "update_slots.h"
 
 #include "lock/bench/client.h"
@@ -30,7 +31,7 @@ constexpr auto control_timeout = std::chrono::seconds(60);
 
 struct Settings {
     std::string backend, workload;
-    size_t updates, slots;
+    size_t updates, slots, cohort_cap;
     unsigned writer, writer_count;
     std::vector<NodeId> replicas;
     lock::rdma::Config net;
@@ -46,6 +47,7 @@ Settings settings(const lock::Options& opt) {
     s.workload = opt.get("workload", "hot");
     s.updates = opt.number("updates", 100'000);
     s.slots = opt.number("outstanding-per-client", 1);
+    s.cohort_cap = opt.number("cohort-cap", 0);
     const auto writer = opt.number("writer", 0);
     const auto writer_count = opt.number("writer-count", 2);
     s.memory = opt.number("memory", 0) == 1;
@@ -56,6 +58,9 @@ Settings settings(const lock::Options& opt) {
         throw std::invalid_argument("invalid Sherman workload");
     s.writer = writer;
     s.writer_count = writer_count;
+    if (s.cohort_cap > sherman_trial::max_cohort_cap ||
+        (s.cohort_cap && s.backend != "hamu" && s.backend != "declock"))
+        throw std::invalid_argument("Sherman cohort cap must be 0..16 and requires HaMu or DecLock");
     if (native(s.backend)) return s;
 
     const auto self = opt.number("node-id", 0);
@@ -203,6 +208,10 @@ public:
         if (replicated_) replicated_->enter_external(slot);
     }
 
+    bool can_borrow(size_t slot) const {
+        return !replicated_ || replicated_->can_borrow_external(slot);
+    }
+
     void finish(size_t slot) {
         if (replicated_) replicated_->finish_external(slot);
         if (declock_) declock_->release_external(slot);
@@ -265,23 +274,24 @@ using sherman_trial::LockWait;
 
 int64_t run_updates(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
                     const std::vector<size_t>& picks, const std::vector<GlobalAddress>& leaves,
-                    const std::vector<Key>& representatives, std::vector<int64_t>& samples) {
+                    const std::vector<Key>& representatives, std::vector<int64_t>& samples,
+                    size_t& borrowed) {
     const bool hot = s.workload == "hot";
     const bool use_native = native(s.backend);
-    auto run_slot = [&](size_t slot, CoroContext* context, auto&& wait) {
+    auto run_slot = [&](auto& adapter, size_t slot, CoroContext* context, auto&& wait) {
         size_t current = 0;
         const std::function<void()> acquire = [&] {
             if (context) {
-                lock.submit(slot, current);
+                adapter.submit(slot, current);
                 wait(LockWait::Acquire);
-                lock.enter(slot);
+                adapter.enter(slot);
             } else {
                 lock.acquire(current);
             }
         };
         const std::function<void()> release = [&] {
             if (context) {
-                lock.finish(slot);
+                adapter.finish(slot);
                 wait(LockWait::Release);
             } else {
                 lock.release();
@@ -306,12 +316,23 @@ int64_t run_updates(const Settings& s, DSM& dsm, Tree& tree, ExternalLock& lock,
         run();
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
     };
-    if (s.slots == 1) {
-        return measure([&] { run_slot(0, nullptr, [](LockWait) {}); });
+    if (s.slots == 1 && !s.cohort_cap) {
+        return measure([&] { run_slot(lock, 0, nullptr, [](LockWait) {}); });
     }
 
-    return sherman_trial::run_slots(s.slots, use_native, dsm, tree, lock,
-                                    run_slot, measure, control_timeout);
+    auto run_concurrent = [&](auto& adapter) {
+        return sherman_trial::run_slots(s.slots, use_native, dsm, tree, adapter,
+            [&](size_t slot, CoroContext* context, auto&& wait) {
+                run_slot(adapter, slot, context, wait);
+            }, measure, control_timeout);
+    };
+    if (s.cohort_cap) {
+        sherman_trial::LocalCohorts cohorts(lock, s.slots, leaves.size(), s.cohort_cap);
+        const auto elapsed = run_concurrent(cohorts);
+        borrowed = cohorts.borrowed();
+        return elapsed;
+    }
+    return run_concurrent(lock);
 }
 
 void writer(const Settings& s) {
@@ -363,7 +384,9 @@ void writer(const Settings& s) {
 
     std::vector<int64_t> samples(s.updates);
     ExternalLock lock(s);
-    const auto elapsed = run_updates(s, dsm, tree, lock, picks, leaves, representatives, samples);
+    size_t borrowed = 0;
+    const auto elapsed = run_updates(s, dsm, tree, lock, picks, leaves, representatives, samples,
+                                     borrowed);
     lock.stop();
     dsm.barrier("sherman-finished");
     Value final_sum = 0;
@@ -380,6 +403,7 @@ void writer(const Settings& s) {
     if (!output) throw std::runtime_error("write Sherman latency samples failed");
     std::cout << "SHERMAN_OK " << s.writer << ' ' << s.updates << ' ' << elapsed << ' '
               << leaves.size() << ' ' << fingerprint << ' ' << final_sum << std::endl;
+    if (s.cohort_cap) std::cout << "SHERMAN_COHORT " << s.cohort_cap << ' ' << borrowed << std::endl;
     dsm.barrier("sherman-verified");
 }
 

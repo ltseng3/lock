@@ -27,6 +27,12 @@ def plot(directory):
         rows = list(csv.DictReader(results))
     if not rows:
         raise ValueError("no verified Sherman trials")
+    caps = sorted({int(row.get("cohort_cap", 0)) for row in rows})
+    for cap in caps:
+        plot_cap(directory, [row for row in rows if int(row.get("cohort_cap", 0)) == cap], cap)
+
+
+def plot_cap(directory, rows, cap):
     workloads = [name for name in WORKLOADS if any(row["workload"] == name for row in rows)]
     backends = [name for name in LABELS if any(row["backend"] == name for row in rows)]
     groups = {(workload, backend): [r for r in rows if (r["workload"], r["backend"]) ==
@@ -75,13 +81,14 @@ def plot(directory):
     fig.suptitle("Sherman performance by workload", x=.08, ha="left", weight="bold", fontsize=16)
     fig.text(.08, .87, f"{repeat} rotated trial(s) per configuration · "
                       f"{next(iter(clients))} clients × {next(iter(outstanding))} slots · "
-                      f"{next(iter(updates)):,} updates per trial")
+                      f"{next(iter(updates)):,} updates per trial · External cohort cap {cap}")
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(.075, .85),
                ncol=min(len(backends), 6), frameon=False)
     fig.text(.08, .04, "Bars show trial medians. Whiskers show the observed min–max.")
     fig.subplots_adjust(top=.72, bottom=.15, wspace=.28)
-    fig.savefig(directory / "performance-by-workload.png", dpi=240)
+    suffix = f"-c{cap}" if cap else ""
+    fig.savefig(directory / f"performance-by-workload{suffix}.png", dpi=240)
     plt.close(fig)
 
 

@@ -37,6 +37,9 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
     : net_(net), cfg_(std::move(cfg)),
       ops_(cfg_.outstanding * cfg_.workers),
       read_mix_(cfg_.seed ^ (uint64_t{cfg_.self} << 16)) {
+    if (cfg_.external_work && (ops_.size() != 1 || cfg_.handoff_local_cohort_max ||
+                               cfg_.handoff_peer_read || cfg_.recovery_trace))
+        throw std::invalid_argument("external work requires one slot and push-only ownership");
     if (cfg_.workers < 1 || cfg_.workers > 16 ||
         cfg_.outstanding * cfg_.workers > 512)
         throw std::invalid_argument("workers * outstanding must be 1..512");
@@ -121,7 +124,7 @@ void ClientEngine::submit(size_t slot) {
         throw std::logic_error("slot not idle or READ still in flight");
     ++op.generation;
     op.request = 0;
-    if (!op.retry_lock) {
+    if (!op.retry_lock && !cfg_.external_work) {
         op.lock = pickers_.at(slot / cfg_.outstanding).next();
         op.read_only = cfg_.handoff_read_percent &&
             std::uniform_int_distribution<unsigned>(0, 99)(read_mix_) < cfg_.handoff_read_percent;
@@ -165,6 +168,10 @@ void ClientEngine::submit_remote(size_t slot) {
 void ClientEngine::begin_critical_section(size_t slot) {
     auto& op = ops_[slot];
     op.acquired = Clock::now();
+    if (cfg_.external_work) {
+        op.phase = Phase::ExternalCriticalSection;
+        return;
+    }
     if (cfg_.critical_section_ops == 0) {
         op.phase = Phase::EmptyCriticalSection;
         empty_sections_.push_back(slot);
@@ -197,7 +204,8 @@ void ClientEngine::finish_empty_sections() {
 }
 void ClientEngine::release(size_t slot) {
     const auto phase = ops_.at(slot).phase;
-    if (phase != Phase::Writing && phase != Phase::Reading && phase != Phase::EmptyCriticalSection)
+    if (phase != Phase::Writing && phase != Phase::Reading &&
+        phase != Phase::EmptyCriticalSection && phase != Phase::ExternalCriticalSection)
         throw std::runtime_error("release before critical section completion");
     if (!local_cohorts_.empty()) {
         slot = cohort_owner_to_release(slot);
@@ -388,6 +396,8 @@ void ClientEngine::activate(size_t slot) {
         throw std::runtime_error("invalid activation state");
     op.started = true;
     if (cfg_.deadline.enabled() && !cfg_.deadline.can_start(HandoffDeadline::now(), op.deadline_ns)) {
+        if (cfg_.external_work)
+            throw std::runtime_error("external grant arrived with insufficient lease time");
         op.skipped = true;
         op.phase = Phase::EmptyCriticalSection;
         // Use the normal iterative drain for local handoff chains.
@@ -694,15 +704,11 @@ void ClientEngine::handle(const rdma::Completion& c) {
         break;
     }
 }
-void ClientEngine::run() {
-    latency_samples_.prepare(LatencySamples::capacity_for(
-        cfg_.duration_seconds, cfg_.latency_sample_capacity));
+void ClientEngine::start_barrier(std::vector<rdma::Completion>& completions) {
     const NodeId initial_leader = leader();
     net_.send(initial_leader, message(Kind::Ready, cfg_.self));
     auto barrier_deadline = Clock::now() + std::chrono::seconds(cfg_.watchdog_seconds);
     bool barrier = false;
-    std::vector<rdma::Completion> completions;
-    completions.reserve(64);
     while (!barrier && Clock::now() < barrier_deadline) {
         net_.poll_into(completions);
         for (const auto& e : completions) {
@@ -715,6 +721,82 @@ void ClientEngine::run() {
         }
     }
     if (!barrier) throw std::runtime_error("client start barrier timeout");
+}
+
+void ClientEngine::start_external() {
+    if (!cfg_.external_work || external_started_)
+        throw std::logic_error("invalid external client start");
+    external_completions_.reserve(64);
+    start_barrier(external_completions_);
+    external_started_ = true;
+}
+
+void ClientEngine::wait_external(Phase phase, bool stopping) {
+    const auto timeout = Clock::now() + std::chrono::seconds(cfg_.watchdog_seconds);
+    const auto& op = ops_.front();
+    while (true) {
+        if (Clock::now() >= timeout || net_.peer_failed(leader()))
+            throw std::runtime_error("external lock progress failed");
+        if (cfg_.deadline.enabled()) {
+            if (op.phase == Phase::WaitOrder &&
+                cfg_.deadline.expired(HandoffDeadline::now(), op.deadline_ns))
+                throw std::runtime_error("external acquisition expired");
+            post_replica_markers();
+        }
+        net_.poll_into(external_completions_);
+        for (const auto& event : external_completions_)
+            handle(event);
+        if (!stopping && op.phase == phase &&
+            (phase != Phase::Idle || !cfg_.deadline.enabled() || !marker_backpressure()))
+            return;
+        if (stopping && !stop_sent_ && markers_drained() &&
+            retired_.empty() && awaited_.empty() && deferred_marker_slots_.empty()) {
+            send_to_leader(message(Kind::Stop, cfg_.self));
+            stop_sent_ = leader();
+        }
+        if (stopping && server_stopped_) return;
+    }
+}
+
+void ClientEngine::acquire_external(LockId key) {
+    auto& op = ops_.front();
+    if (!external_started_ || stop_sent_ || op.phase != Phase::Idle || key >= cfg_.lock_count)
+        throw std::logic_error("invalid external acquire");
+    op.lock = key;
+    submit(0);
+    wait_external(Phase::ExternalCriticalSection);
+    if (cfg_.deadline.enabled()) {
+        external_begin_ns_ = HandoffDeadline::now();
+        if (!cfg_.deadline.can_start(external_begin_ns_, op.deadline_ns))
+            throw std::runtime_error("insufficient lease time to enter external work");
+    }
+}
+
+void ClientEngine::release_external() {
+    if (!external_started_ || ops_.front().phase != Phase::ExternalCriticalSection)
+        throw std::logic_error("external release without ownership");
+    if (cfg_.deadline.enabled()) {
+        const auto now = HandoffDeadline::now();
+        if (now < external_begin_ns_ || now - external_begin_ns_ > cfg_.deadline.work_ns)
+            throw std::runtime_error("external work overran its configured lease bound");
+    }
+    release(0);
+    wait_external(Phase::Idle);
+}
+
+void ClientEngine::stop_external() {
+    if (!external_started_ || stop_sent_ || ops_.front().phase != Phase::Idle)
+        throw std::logic_error("invalid external client stop");
+    wait_external(Phase::Idle, true);
+}
+
+void ClientEngine::run() {
+    if (cfg_.external_work) throw std::logic_error("use the external client entry points");
+    latency_samples_.prepare(LatencySamples::capacity_for(
+        cfg_.duration_seconds, cfg_.latency_sample_capacity));
+    std::vector<rdma::Completion> completions;
+    completions.reserve(64);
+    start_barrier(completions);
     const auto start = Clock::now();
     measurement_start_unix_ns_ = HandoffDeadline::now() + cfg_.warmup_seconds * 1'000'000'000;
     if (cfg_.recovery_trace)

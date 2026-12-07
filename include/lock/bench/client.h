@@ -38,18 +38,25 @@ struct ClientConfig {
     bool recovery_trace = false;
     uint64_t handoff_read_percent = 0;
     uint64_t handoff_local_cohort_max = 0;
+    bool external_work = false;
 };
 class ClientEngine {
 public:
     ClientEngine(rdma::Transport& net, ClientConfig cfg);
     void run();
+    // One synchronous application operation per client. The caller must
+    // finish its data accesses before releasing ownership.
+    void start_external();
+    void acquire_external(LockId key);
+    void release_external();
+    void stop_external();
 private:
     // Hardware-free event-order regression tests drive the real client state machine.
     friend struct ClientEngineTestAccess;
     using Clock = std::chrono::steady_clock;
     enum class Phase {
         Idle, LocalWait, WaitGrant, WaitOrder, WaitCas, Reading, Writing,
-        EmptyCriticalSection, HoldingCohort, WaitRelease, WaitCasRelease
+        EmptyCriticalSection, ExternalCriticalSection, HoldingCohort, WaitRelease, WaitCasRelease
     };
     enum class Purpose { AcquireCas, DataRead, DataWrite, ReleaseCas, ReleaseWrite, PredecessorRead };
     static constexpr size_t kNoSlot = static_cast<size_t>(-1);
@@ -183,6 +190,11 @@ private:
     Clock::time_point measurement_begin_{}, measurement_end_{};
     size_t completed_ = 0;
     LatencySamples latency_samples_;
+    std::vector<rdma::Completion> external_completions_;
+    bool external_started_ = false;
+    uint64_t external_begin_ns_ = 0;
+    void start_barrier(std::vector<rdma::Completion>& completions);
+    void wait_external(Phase phase, bool stopping = false);
     WorkId track(size_t slot, Purpose purpose);
     void submit(size_t slot);
     void submit_remote(size_t slot);

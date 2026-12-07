@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Stage, run, validate, and archive the Sherman lock comparison on CloudLab."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+import hashlib
+import json
+import math
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory, mkdtemp
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent))
+from cluster import Remote, Topology
+from run import kill_node, launch_process
+
+SHERMAN_REV = "9bca43141f487f7a1b0492b88f106476eb3dbbf6"
+CITYHASH_REV = "f5dc54147fcce12cefd16548c8e760d68ac04226"
+BACKENDS = ("native", "native-split", "cas", "mu", "hamu", "declock")
+WORKLOADS = ("hot", "uniform", "zipf")
+NATIVE = {"native", "native-split"}
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def checked_out(root, url, revision):
+    subprocess.run(["git", "clone", "--quiet", url, str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "checkout", "--quiet", "--detach", revision],
+                   check=True)
+
+
+def plan(backends, workloads, repeats, port):
+    for repeat in range(repeats):
+        shift = repeat % len(backends)
+        for workload in workloads:
+            for backend in backends[shift:] + backends[:shift]:
+                yield backend, workload, repeat, port, port + 1
+                port += 2
+
+
+def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata):
+    with TemporaryDirectory(prefix="sherman-sources-", dir=ROOT / "results") as temporary:
+        source = Path(temporary)
+        checked_out(source / "sherman", "https://github.com/thustorage/Sherman.git",
+                    SHERMAN_REV)
+        subprocess.run(["git", "-C", str(source / "sherman"), "apply",
+                        str(HERE / "upstream.patch")], check=True)
+        checked_out(source / "cityhash", "https://github.com/google/cityhash.git",
+                    CITYHASH_REV)
+
+        def build(node):
+            remote.deploy(node, ROOT, deploy)
+            directory = shlex.quote(deploy)
+            commands = [f"cd {directory}"]
+            if node.id in fixtures:
+                remote.deploy(node, source / "sherman", deploy + "/upstream-sherman")
+                remote.deploy(node, source / "cityhash", deploy + "/upstream-cityhash")
+                commands += [
+                    f"(cd upstream-cityhash && CXX={shlex.quote(compiler)} "
+                    f"./configure --disable-shared --prefix={directory}/cityhash && "
+                    "make -j 4 && make install)",
+                    f"CXX={shlex.quote(compiler)} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "
+                    f"-DLOCK_SHERMAN_SOURCE={directory}/upstream-sherman "
+                    f"-DCMAKE_PREFIX_PATH={directory}/cityhash",
+                    "cmake --build build --target lock_sherman_trial -j 4",
+                    "sha256sum build/lock_sherman_trial",
+                ]
+            elif node.id in servers:
+                commands += [
+                    f"CXX={shlex.quote(compiler)} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release",
+                ]
+            if node.id in servers:
+                commands += ["cmake --build build --target lock_server -j 4",
+                             "sha256sum build/lock_server"]
+            try:
+                log = remote.command(node, " && ".join(commands), timeout=600, operation="Sherman build")
+            except Exception as exc:
+                (metadata / f"build-{node.id}.log").write_text(str(exc) + "\n")
+                raise
+            (metadata / f"build-{node.id}.log").write_text(log)
+
+        remote.parallel(nodes, build)
+
+
+def cache_command(host, port, request, operation):
+    end = time.monotonic() + 55
+    while time.monotonic() < end:
+        try:
+            with socket.create_connection((host, port), timeout=2) as connection:
+                connection.sendall(request)
+                with connection.makefile("rb") as reply:
+                    if operation(reply):
+                        return
+        except OSError:
+            pass
+        time.sleep(0.2)
+    raise TimeoutError(f"Sherman memcached gate timed out on {host}:{port}")
+
+
+def initialize_cache(host, port):
+    cache_command(host, port, b"set serverNum 0 0 1\r\n0\r\n",
+                  lambda reply: reply.readline() == b"STORED\r\n")
+
+
+def wait_for_first_writer(host, port):
+    def joined(reply):
+        header = reply.readline()
+        return header.startswith(b"VALUE serverNum ") and reply.readline() == b"1\r\n"
+    cache_command(host, port, b"get serverNum\r\n", joined)
+
+
+def summarize_trial(directory, workload, updates):
+    messages = []
+    samples = []
+    for writer in range(2):
+        log = (directory / f"writer-{writer}.log").read_text()
+        markers = [line.split() for line in log.splitlines() if line.startswith("SHERMAN_OK ")]
+        if len(markers) != 1:
+            raise ValueError(f"expected a verified result from writer {writer}")
+        values = tuple(map(int, markers[0][1:]))
+        if len(values) != 6 or values[:2] != (writer, updates) or values[2] <= 0:
+            raise ValueError(f"invalid result from writer {writer}")
+        with (directory / f"samples-{writer}.csv").open(newline="") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != ["update_ns"]:
+                raise ValueError("invalid Sherman latency schema")
+            timings = [int(row["update_ns"]) for row in reader]
+        if len(timings) != updates or any(t <= 0 for t in timings):
+            raise ValueError("sample count or timings disagree with writer result")
+        samples.extend(timings)
+        messages.append(values)
+    leaves = 1 if workload == "hot" else 37
+    keys = 1 if workload == "hot" else 1024
+    if (messages[0][3:] != messages[1][3:] or messages[0][3] != leaves or
+            messages[0][5] != keys + updates * 2):
+        raise ValueError("writers disagree on the leaf layout or final values")
+    elapsed = max(message[2] for message in messages)
+    samples.sort()
+    return {"updates": updates * 2, "leaves": leaves, "layout": messages[0][4],
+            "elapsed_ns": elapsed, "updates_per_second": len(samples) * 1e9 / elapsed,
+            "update_p99_us": samples[math.ceil(.99 * len(samples)) - 1] / 1000}
+
+
+def trial(remote, topo, writers, deploy, out, backend, workload, repeat, cache_port, lock_port,
+          updates):
+    name = f"{repeat + 1:02d}-{workload}-{backend}"
+    directory = out / "trials" / name
+    directory.mkdir(parents=True)
+    folder = f"{deploy}/runs/{name}"
+    leader = topo.replicas[0]
+    memory = topo.by_id(leader)
+    replica_ids = (leader,) if backend == "declock" else topo.replicas
+    peers = ",".join(f"{node}@{topo.by_id(node).rdma_ip}" for node in (*replica_ids, *writers))
+    mem_ip = memory.rdma_ip
+    epoch = time.time_ns() // 1000 - 10_000_000
+    locks = 1 if workload == "hot" else 64
+    network = [f"--peers={peers}", f"--tcp-port={lock_port}", f"--ib-port={topo.ib_port}",
+               f"--device={topo.device}", "--replicas=" + ",".join(map(str, replica_ids))]
+    fixed = [f"--handoff-epoch-us={epoch}", "--handoff-lease-us=50000",
+             "--handoff-clock-error-us=1000", "--handoff-work-bound-us=5000"]
+    write_json(directory / "settings.json", dict(backend=backend, workload=workload, repeat=repeat,
+               updates_per_writer=updates, writers=writers, lock_hosts=(
+                   [] if backend in NATIVE else replica_ids), memcached_port=cache_port,
+               lock_port=lock_port, ha_mu_epoch_us=epoch if backend == "hamu" else None))
+    launch = "timeout --kill-after=5s 180s "
+    processes = []
+    pool = ThreadPoolExecutor(max_workers=2)
+
+    def start(node, scratch, argv, *, log=None, memlock=None, wait=False):
+        command = launch + shlex.join(argv)
+        return launch_process(remote, node, deploy, scratch, command,
+                              log or "node.log", "pid", memlock_kib=memlock,
+                              wait_timeout=190 if wait else None)
+
+    def run_writer(rank):
+        node = topo.by_id(writers[rank])
+        parent = f"{folder}/writer-{rank}"
+        scratch = f"{parent}/run"
+        conf = shlex.quote(f"{parent}/memcached.conf")
+        remote.command(node, f"mkdir -p {shlex.quote(scratch)} && "
+                       f"printf '%s\\n' {shlex.quote(mem_ip)} {cache_port} > {conf}")
+        args = [f"--backend={backend}", f"--workload={workload}", f"--updates={updates}",
+                f"--writer={rank}", f"--node-id={node.id}", *network]
+        if backend == "hamu":
+            args += fixed
+        env = ["env", f"SHERMAN_DEVICE={topo.device}", f"SHERMAN_IB_PORT={topo.ib_port}",
+               "stdbuf", "-oL", "-eL", deploy + "/build/lock_sherman_trial", *args]
+        start(node, scratch, ["bash", "-c", f"cd {shlex.quote(scratch)} && exec {shlex.join(env)}"],
+              memlock=3 * 1024 * 1024, wait=True)
+
+    try:
+        cache_folder = f"{folder}/cache"
+        processes.append((memory, cache_folder, "cache.log"))
+        start(memory, cache_folder, ["memcached", "-l", mem_ip, "-p", str(cache_port),
+                                     "-U", "0", "-m", "16"])
+        initialize_cache(mem_ip, cache_port)
+        if backend == "declock":
+            path = f"{folder}/locks"
+            processes.append((memory, path, f"lock-{leader}.log"))
+            start(memory, path, [deploy + "/build/lock_sherman_trial", "--backend=declock",
+                                 "--memory=1", f"--node-id={leader}", *network],
+                  memlock=256 * 1024)
+        elif backend not in NATIVE:
+            for replica in replica_ids:
+                node = topo.by_id(replica)
+                path = f"{folder}/locks"
+                processes.append((node, path, f"lock-{replica}.log"))
+                args = [deploy + "/build/lock_server",
+                        f"--backend={'handoff' if backend == 'hamu' else backend}",
+                        f"--node-id={replica}", f"--locks={locks}", "--memory-mib=512",
+                        "--clients=" + ",".join(map(str, writers)), *network]
+                if backend != "cas":
+                    args += ["--mu-lanes=2", "--replication-batch=16"]
+                if backend == "hamu":
+                    args += [*fixed, "--handoff-inflight-window=256", "--prepared-window=64",
+                             "--handoff-batch-release-acks=1"]
+                start(node, path, args, memlock=540 * 1024)
+        processes += [(topo.by_id(node), f"{folder}/writer-{rank}/run", f"writer-{rank}.log")
+                      for rank, node in enumerate(writers)]
+        futures = [pool.submit(run_writer, 0)]
+        wait_for_first_writer(mem_ip, cache_port)
+        futures.append(pool.submit(run_writer, 1))
+        for future in as_completed(futures):
+            future.result()
+        for rank, node in enumerate(writers):
+            remote.collect(topo.by_id(node), f"{folder}/writer-{rank}/run/samples.csv",
+                           directory / f"samples-{rank}.csv")
+    finally:
+        errors = []
+        for node, path, log in reversed(processes):
+            try:
+                kill_node(remote, node, path)
+            except Exception as exc:
+                errors.append(f"cleanup {node.id}: {exc}")
+            try:
+                remote.collect(node, path + "/node.log", directory / log)
+            except Exception as exc:
+                errors.append(f"collect {log}: {exc}")
+        pool.shutdown(wait=True)
+        if errors:
+            (directory / "collection.log").write_text("\n".join(errors) + "\n")
+    return dict(backend=backend, workload=workload, repeat=repeat + 1,
+                **summarize_trial(directory, workload, updates))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--topology", type=Path, required=True)
+    parser.add_argument("--writers", nargs=2, type=int)
+    parser.add_argument("--backend", action="append", choices=BACKENDS)
+    parser.add_argument("--workload", action="append", choices=WORKLOADS)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--updates", type=int, default=100_000, help="updates per writer per trial")
+    parser.add_argument("--first-port", type=int, default=28725)
+    parser.add_argument("--compiler", default="g++")
+    parser.add_argument("--identity")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    topo = Topology.load(args.topology)
+    if len(topo.replicas) != 3:
+        parser.error("the Sherman fixture requires three configured replica hosts")
+    writers = tuple(args.writers or topo.clients[:2])
+    if len(set(writers)) != 2 or not set(writers).issubset(topo.clients):
+        parser.error("select two distinct writer IDs from the topology clients")
+    backends = args.backend or list(BACKENDS)
+    workloads = args.workload or list(WORKLOADS)
+    if (len(backends) != len(set(backends)) or len(workloads) != len(set(workloads))
+            or not 1 <= args.repeats <= 100 or not 1 <= args.updates <= 10_000_000):
+        parser.error("invalid repeats, updates, or duplicate selections")
+    if not 1024 <= args.first_port or args.first_port + 2 * args.repeats * len(backends) * len(workloads) > 65536:
+        parser.error("trial ports do not fit")
+    trials = list(plan(backends, workloads, args.repeats, args.first_port))
+    if args.dry_run:
+        for backend, workload, repeat, cache, lock in trials:
+            print(f"{repeat + 1:02d} {workload:7s} {backend:12s} writers={writers} "
+                  f"updates/writer={args.updates} cache={cache} lock={lock}")
+        return
+
+    (ROOT / "results").mkdir(exist_ok=True)
+    if args.output:
+        out = args.output.resolve()
+        out.mkdir(parents=True)
+    else:
+        out = Path(mkdtemp(prefix="sherman-", dir=ROOT / "results"))
+    archive = out.with_name(out.name + ".tar.gz")
+    if archive.exists():
+        parser.error("choose an output with an unused archive name")
+    meta = out / "metadata"
+    meta.mkdir()
+    shutil.copyfile(args.topology, meta / "topology.json")
+    shutil.copyfile(HERE / "plot_sherman.py", out / "plot_sherman.py")
+    current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
+    patch = hashlib.sha256((HERE / "upstream.patch").read_bytes()).hexdigest()
+    write_json(meta / "source.json", {"lock": current, "lock_dirty": bool(dirty),
+               "sherman": SHERMAN_REV, "cityhash": CITYHASH_REV, "sherman_patch_sha256": patch,
+               "compiler": args.compiler, "writers": writers})
+    if dirty:
+        (meta / "worktree.diff").write_text(subprocess.check_output(
+            ["git", "diff", "HEAD"], cwd=ROOT, text=True))
+    remote = Remote(topo.ssh_user, args.identity, local_node_id=topo.controller_node_id)
+    deploy = f"/tmp/lock-sherman-{current[:8]}-{time.time_ns()}"
+    servers = set(topo.replicas) if any(b not in NATIVE | {"declock"} for b in backends) else set()
+    fixtures = set(writers)
+    if "declock" in backends:
+        fixtures.add(topo.replicas[0])
+    active = servers | fixtures | {topo.replicas[0]}
+    rows = []
+    layouts = {}
+    try:
+        stage(remote, tuple(topo.by_id(node) for node in sorted(active)), fixtures, servers,
+              deploy, args.compiler, meta)
+        with (out / "summary.csv").open("w", newline="") as stream:
+            writer = None
+            for backend, workload, repeat, cache_port, lock_port in trials:
+                print(f"{repeat + 1:02d} {workload} {backend}", flush=True)
+                row = trial(remote, topo, writers, deploy, out, backend, workload, repeat,
+                            cache_port, lock_port, args.updates)
+                if layouts.setdefault(row["leaves"], row["layout"]) != row["layout"]:
+                    raise ValueError("leaf layout changed between trials")
+                rows.append(row)
+                if writer is None:
+                    writer = csv.DictWriter(stream, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                stream.flush()
+        subprocess.run([sys.executable, str(HERE / "plot_sherman.py"), str(out)], check=True)
+    except BaseException as exc:
+        write_json(meta / "status.json", {"valid_trials": len(rows), "error": str(exc)})
+        raise
+    else:
+        write_json(meta / "status.json", {"valid_trials": len(rows), "error": None})
+    finally:
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(out, arcname=out.name)
+        controller = topo.by_id(topo.controller_node_id)
+        print(f"TARBALL {archive}", flush=True)
+        print("DOWNLOAD " + shlex.join(["scp", f"{topo.ssh_user}@{controller.ssh_host}:{archive}", "."]),
+              flush=True)
+
+
+if __name__ == "__main__":
+    main()

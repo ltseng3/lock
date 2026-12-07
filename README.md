@@ -1,5 +1,8 @@
 # RDMA locks
 
+The [Sherman application benchmark](experiments/sherman/README.md) compares
+native Sherman, CAS, Mu, HaMu, and DecLock on CloudLab.
+
 This repository contains a shared RDMA transport, three lock backends, and a
 workload runner. Clients and replicas establish reliable connected (RC) queue
 pairs at startup. Clients then use SEND, WRITE, READ, or CAS according to the

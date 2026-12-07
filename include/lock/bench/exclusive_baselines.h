@@ -66,10 +66,11 @@ template<Protocol protocol, class Network = rdma::Transport>
 class Client {
 public:
     Client(Network& net, NodeId memory, size_t workers, Layout layout,
-           uint32_t retry_base_ns = 0, uint64_t seed = 1)
+           uint32_t retry_base_ns = 0, uint64_t seed = 1, bool external_work = false)
         : net_(net), self_(net.self()), memory_(memory), layout_(layout),
           scratch_words_(layout.scratch_words()), workers_(workers),
-          retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)) {
+          retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)),
+          external_work_(external_work) {
         if (!workers || workers > kMaxWorkers || layout.protocol != protocol)
             throw std::invalid_argument("invalid exclusive benchmark client layout");
         scratch_ = static_cast<uint64_t*>(
@@ -144,6 +145,13 @@ public:
         }
     }
 
+    bool owns(size_t slot) const { return workers_.at(slot).phase == Phase::Held; }
+    void release_external(size_t slot) {
+        if (!external_work_ || !owns(slot))
+            throw std::logic_error("external release without ownership");
+        release(slot);
+    }
+
     std::span<const Finished> finished() const { return finished_; }
     void clear_finished() { finished_.clear(); }
     size_t active() const { return active_; }
@@ -151,7 +159,7 @@ public:
 
 private:
     enum class Phase {
-        Idle, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
+        Idle, Held, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
         ShiftEnqueue, ShiftWaitGrant, ShiftClear, ShiftWaitSuccessor
     };
     struct Worker {
@@ -197,9 +205,15 @@ private:
         }
     }
 
-    void release(size_t slot) {
+    void acquired(size_t slot) {
         auto& w = workers_[slot];
         w.acquired = Clock::now();
+        if (external_work_) w.phase = Phase::Held;
+        else release(slot);
+    }
+
+    void release(size_t slot) {
+        auto& w = workers_[slot];
 
         if constexpr (protocol == Protocol::DecLock) {
             w.phase = Phase::CqlDequeue;
@@ -236,7 +250,7 @@ private:
                 throw std::runtime_error("CQL ring or ticket overflow");
             w.ticket = head + pending;
             if (!pending) {
-                release(slot);
+                acquired(slot);
                 return;
             }
             w.phase = Phase::CqlPublish;
@@ -249,7 +263,7 @@ private:
         }
         case Phase::CqlPublish:
             if (kind != CompletionKind::Write) break;
-            if (w.grant_seen) release(slot);
+            if (w.grant_seen) acquired(slot);
             else w.phase = Phase::CqlWaitGrant;
             return;
         case Phase::CqlDequeue: {
@@ -326,7 +340,7 @@ private:
                 ++counters_.enqueue_retries;
                 schedule_retry(slot);
             } else if (!old) {
-                release(slot);
+                acquired(slot);
             } else {
                 w.phase = Phase::ShiftWaitGrant;
                 Message next = message(Kind::Next, self_, w.lock, old);
@@ -367,7 +381,7 @@ private:
             if (w.lock != msg.lock_id || w.ticket != msg.position || w.grant_seen)
                 throw std::runtime_error("CQL grant does not name the current request");
             if (w.phase == Phase::CqlPublish) w.grant_seen = true;
-            else if (w.phase == Phase::CqlWaitGrant) release(slot);
+            else if (w.phase == Phase::CqlWaitGrant) acquired(slot);
             else throw std::runtime_error("CQL worker is not awaiting a grant");
         } else {
             const size_t slot = msg.request & kWorkerMask;
@@ -384,7 +398,7 @@ private:
                 if (w.phase == Phase::ShiftWaitSuccessor) shift_grant(slot);
             } else if (kind == Kind::Handoff && w.phase == Phase::ShiftWaitGrant &&
                        w.expected == msg.other) {
-                release(slot);
+                acquired(slot);
             } else {
                 throw std::runtime_error("unexpected ShiftLock notification");
             }
@@ -398,6 +412,7 @@ private:
     std::vector<Worker> workers_;
     uint32_t retry_base_ns_;
     std::minstd_rand rng_;
+    bool external_work_;
     std::vector<Retry> retries_;
     uint64_t* scratch_ = nullptr;
     size_t active_ = 0;

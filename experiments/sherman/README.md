@@ -1,0 +1,76 @@
+# Sherman backend comparison
+
+This runner compares Sherman native batched unlock, native split write/unlock,
+external CAS, Mu, fixed-deadline HaMu, and exclusive DecLock CQL. It fetches
+pinned upstream Sherman and CityHash and builds them with the lock engines on
+this branch. The Sherman patch uses standard verbs, host-memory lock words, and
+one application thread per host.
+
+## CloudLab
+
+Use an InfiniBand allocation with two writer hosts and three lock hosts. Create
+a topology JSON in the format of [apt13.json](../topologies/apt13.json) with the
+allocation's SSH endpoints and InfiniBand addresses. Run on the node identified
+by controller_node_id. The controller needs Git, rsync, Python 3, and
+Matplotlib. Writer hosts and the first lock host need a C++20 compiler (GCC 10
+or later), CMake, make, libibverbs development headers, Boost coroutine and
+system, and libmemcached development headers. Remaining lock hosts need the
+same compiler, CMake, make, and libibverbs development files. Install
+memcached on the first lock host. For example, on the writer hosts and first
+lock host on Ubuntu:
+
+    sudo apt-get install cmake make g++-10 libibverbs-dev libboost-coroutine-dev libboost-system-dev libmemcached-dev memcached
+
+The runner uses the repo's memlock helper. Writers need at least 3 GiB of
+registered-memory allowance and corresponding RAM. It stages the sources and
+builds fresh binaries in a unique temporary directory per invocation. Set
+the device and InfiniBand port in the topology. The host-memory Sherman
+fixture requires an InfiniBand LID. Keep the experiment clocks within the
+configured HaMu bound of 1 ms. The default lease in this fixture is 50 ms
+with a 5 ms check-to-completion work bound. A grant without enough time or an
+observed overrun fails the trial.
+
+Print the plan without contacting CloudLab:
+
+    python3 experiments/sherman/run_sherman.py --topology experiments/topologies/apt13.json --dry-run
+
+On the controller, start with a base check:
+
+    python3 -u experiments/sherman/run_sherman.py \
+      --topology /path/to/cloudlab.json --compiler g++-10 \
+      --backend native --backend declock --backend hamu \
+      --workload hot --updates 10000 --repeats 1
+
+The first two client IDs are selected as writers by default. Use
+--writers ID0 ID1 to choose others. Writer 0 joins first and hosts the
+preloaded tree. The first lock host runs a fresh memcached process for each
+trial and hosts the DecLock ring when selected. CAS uses the existing
+three-host shard mapping. Mu and HaMu use three replicas and two lanes. DecLock
+uses one lock host, successor prefetch, and read/atomic depth 4. There is one
+update in flight per writer and no borrowing. The trial measures healthy-path
+updates of existing records and makes no structural changes while timing.
+
+For the full figure, omit the backend, workload, update, and repeat filters:
+
+    python3 -u experiments/sherman/run_sherman.py \
+      --topology /path/to/cloudlab.json --compiler g++-10
+
+This gives 54 trials, with 100,000 updates per writer, the same seeded streams
+per backend, and three rotated repeats. The hot workload skips lookup. Both
+37-leaf workloads include root lookup in each timed sample. Each writer checks
+every key against exact expected counts. The controller checks the layout,
+counts, final values, and sample counts before adding a row to summary.csv.
+The first available ports start at 28725; set --first-port for another
+unused range on the allocation.
+
+The runner prints a DOWNLOAD command for the tarball. The archive includes
+topology, source revisions, remote build logs with binary hashes, per-trial
+settings, writer samples and logs, summary.csv, and performance-by-workload.png
+when plotting succeeds. Failed campaigns still bundle the available logs.
+To regenerate the figure after extraction, run:
+
+    python3 /path/to/extracted-run/plot_sherman.py /path/to/extracted-run
+
+The plot pools both writers' latencies within each trial. Throughput divides
+the combined update count by the longer writer interval. Bars and whiskers
+show the trial median and observed min–max.

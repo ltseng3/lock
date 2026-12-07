@@ -23,6 +23,7 @@ struct Posted {
     uint64_t inline_value = 0;
 };
 std::vector<Posted> posted;
+std::vector<rdma::Completion> pending_completions;
 NodeId failed_peer = 0;
 }
 namespace lock::rdma {
@@ -77,7 +78,10 @@ void Transport::compare_swap(NodeId peer, uint64_t* result, size_t offset,
                              uint64_t, uint64_t, WorkId id) {
     posted.push_back({CompletionKind::CompareSwap, peer, id, result, {}, offset});
 }
-void Transport::poll_into(std::vector<Completion>& out, int) { out.clear(); }
+void Transport::poll_into(std::vector<Completion>& out, int) {
+    out.assign(pending_completions.begin(), pending_completions.end());
+    pending_completions.clear();
+}
 } // namespace lock::rdma
 
 namespace lock {
@@ -106,7 +110,7 @@ struct ClientEngineTestAccess {
         });
     }
     static void require(bool ok) {
-        if (!ok) throw std::runtime_error("empty critical section regression failed");
+        if (!ok) throw std::runtime_error("client state machine regression failed");
     }
     static void test_cas_shard_local_address() {
         rdma::Config nc;
@@ -585,6 +589,37 @@ struct ClientEngineTestAccess {
         require(e.replica_markers_[2].posted == 0);
     }
 
+    static void test_external_fixed_deadline_ownership() {
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
+        cfg.deadline = {10'000'000'000, 1'000, 100'000'000, 0};
+        cfg.external_work = true;
+        cfg.leader_only_markers = true;
+        ClientEngine e(net, cfg);
+        posted.clear();
+        pending_completions.push_back(receive(message(Kind::Ready, 1)));
+        e.start_external();
+
+        const auto request = make_request_id(cfg.self, e.next_sequence_);
+        auto order = message(Kind::Order, 1, 7, request);
+        order.value = 3;
+        pending_completions.push_back(receive(order));
+        e.acquire_external(7);
+        auto acquire = last(rdma::CompletionKind::Send);
+        require(message_kind(acquire.message) == Kind::Acquire &&
+                acquire.message.lock_id == 7 && acquire.message.request == request);
+        require(e.ops_[0].phase == ClientEngine::Phase::ExternalCriticalSection &&
+                writes() == 0 && e.markers_drained());
+
+        e.release_external();
+        require(e.ops_[0].phase == ClientEngine::Phase::Idle && e.requests_.empty());
+        auto retirement = last(rdma::CompletionKind::Write);
+        require(writes() == 1 && retirement.peer == 1 && retirement.inline_value == request);
+        require(retirement.offset == handoff_marker_offset(net.memory_bytes(), order.value, true));
+    }
+
     static void test_fixed_batched_release_acks() {
         rdma::Config nc;
         nc.self = 5;
@@ -835,6 +870,7 @@ struct ClientEngineTestAccess {
         test_marker_batch_fifo();
         test_stalled_follower_markers_do_not_block_leader();
         test_leader_only_markers_follow_promotion();
+        test_external_fixed_deadline_ownership();
         test_fixed_batched_release_acks();
         test_reader_cohort_drains_before_handoff();
         test_reader_cohort_cap_and_writer_fifo();

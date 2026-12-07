@@ -250,10 +250,29 @@ void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
     expect(t.first.finished().size() == 1 && t.second.finished().size() == 1 &&
            f.at(t.layout.header(0)) == 0, "ShiftLock failed to transfer and drain");
 }
+void externally_held_cql() {
+    Layout layout(Protocol::DecLock, 2);
+    Fabric fabric(layout);
+    Network network{fabric, 2, {}};
+    Client<Protocol::DecLock, Network> client(network, 1, 1, layout, 0, 1, true);
+    client.submit(0, 0, Clock::now());
+    fabric.execute(2, Verb::Faa);
+    fabric.deliver(2, CompletionKind::FetchAdd, client);
+    expect(client.owns(0) && !fabric.pending(2, Verb::Dequeue),
+           "DecLock must hold the grant until the application releases it");
+    client.release_external(0);
+    expect(!client.owns(0) && fabric.pending(2, Verb::Dequeue),
+           "application release did not enqueue a CQL dequeue");
+    fabric.execute(2, Verb::Dequeue);
+    fabric.deliver(2, CompletionKind::Read, client);
+    expect(client.finished().size() == 1 && !client.active(),
+           "CQL application release did not complete");
+}
 } // namespace
 
 int main() {
     uncontended_paths();
+    externally_held_cql();
     cql_delayed_publication();
     shift_delayed_successor(false, 0);
     shift_delayed_successor(false, 1000);

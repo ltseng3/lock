@@ -111,10 +111,27 @@ def bootstrap(remote, nodes, fixtures, servers, cache_host, metadata):
     remote.parallel(nodes, setup)
 
 
-def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata):
-    compilers = select_compilers(remote, tuple(node for node in nodes
-                                              if node.id in fixtures or node.id in servers),
-                                 compiler, metadata)
+def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata, build_jobs, build_timeout):
+    build_nodes = tuple(node for node in nodes if node.id in fixtures or node.id in servers)
+    compilers = select_compilers(remote, build_nodes, compiler, metadata)
+    directory = shlex.quote(deploy)
+
+    def run_stage(node, phase, commands):
+        # Bound the remote compiler's lifetime independently of SSH.
+        command = shlex.join(["timeout", "--kill-after=10s", f"{build_timeout}s",
+                              "bash", "-c", " && ".join(commands)])
+        message = shlex.quote(f"Sherman {phase} timed out after {build_timeout}s on node {node.id}")
+        command += (f' || {{ rc=$?; if [ "$rc" -eq 124 ]; then echo {message} >&2; '
+                    'fi; exit "$rc"; }')
+        log = metadata / f"{phase}-{node.id}.log"
+        try:
+            output = remote.command(node, command, timeout=build_timeout + 30,
+                                    operation=f"Sherman {phase}")
+        except (RuntimeError, TimeoutError) as exc:
+            log.write_text(str(exc) + "\n")
+            raise
+        log.write_text(output)
+
     with TemporaryDirectory(prefix="sherman-sources-", dir=ROOT / "results") as temporary:
         source = Path(temporary)
         checked_out(source / "sherman", "https://github.com/thustorage/Sherman.git",
@@ -124,41 +141,41 @@ def stage(remote, nodes, fixtures, servers, deploy, compiler, metadata):
         checked_out(source / "cityhash", "https://github.com/google/cityhash.git",
                     CITYHASH_REV)
 
-        def build(node):
+        def configure(node):
             remote.deploy(node, ROOT, deploy)
-            directory = shlex.quote(deploy)
-            commands = [f"cd {directory}"]
-            if node.id in compilers:
-                cxx = shlex.quote(compilers[node.id])
-                configure = (f"CXX={cxx} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "
-                             "-DLOCK_BUILD_TESTS=OFF")
+            if node.id not in compilers:
+                return
+            cxx = shlex.quote(compilers[node.id])
+            command = (f"CXX={cxx} cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "
+                       "-DLOCK_BUILD_TESTS=OFF")
             if node.id in fixtures:
                 remote.deploy(node, source / "sherman", deploy + "/upstream-sherman")
                 remote.deploy(node, source / "cityhash", deploy + "/upstream-cityhash")
+                command += (f" -DLOCK_SHERMAN_SOURCE={directory}/upstream-sherman"
+                            f" -DSHERMAN_CITYHASH_INCLUDE={directory}/upstream-cityhash/src"
+                            f" -DSHERMAN_CITYHASH_LIBRARY={directory}/upstream-cityhash/libcityhash.a")
+            run_stage(node, "configure", [f"cd {directory}", command])
+
+        def build(node):
+            cxx = shlex.quote(compilers[node.id])
+            commands = [f"cd {directory}"]
+            if node.id in fixtures:
                 commands += [
                     f"(cd upstream-cityhash && CXX={cxx} ./configure --disable-shared && "
                     f"{cxx} -O2 -I. -Isrc -c src/city.cc -o city.o && "
                     "ar rcs libcityhash.a city.o)",
-                    f"{configure} "
-                    f"-DLOCK_SHERMAN_SOURCE={directory}/upstream-sherman "
-                    f"-DSHERMAN_CITYHASH_INCLUDE={directory}/upstream-cityhash/src "
-                    f"-DSHERMAN_CITYHASH_LIBRARY={directory}/upstream-cityhash/libcityhash.a",
-                    "cmake --build build --target lock_sherman_trial -j 4",
+                    f"cmake --build build --target lock_sherman_trial -j {build_jobs}",
                     "sha256sum build/lock_sherman_trial",
                 ]
-            elif node.id in servers:
-                commands.append(configure)
             if node.id in servers:
-                commands += ["cmake --build build --target lock_server -j 4",
+                commands += [f"cmake --build build --target lock_server -j {build_jobs}",
                              "sha256sum build/lock_server"]
-            try:
-                log = remote.command(node, " && ".join(commands), timeout=600, operation="Sherman build")
-            except Exception as exc:
-                (metadata / f"build-{node.id}.log").write_text(str(exc) + "\n")
-                raise
-            (metadata / f"build-{node.id}.log").write_text(log)
+            run_stage(node, "build", commands)
 
-        remote.parallel(nodes, build)
+        print("Configuring Sherman on participating hosts", flush=True)
+        remote.parallel(nodes, configure)
+        print(f"Building Sherman ({build_jobs} compiler jobs per host)", flush=True)
+        remote.parallel(build_nodes, build)
 
 
 def cache_command(host, port, request, operation):
@@ -348,6 +365,10 @@ def main():
                         help=f"concurrent update slots per client (1..{MAX_OUTSTANDING}, default: 1)")
     parser.add_argument("--first-port", type=int, default=28725)
     parser.add_argument("--compiler", help="C++ compiler on every build host (default: auto-detect)")
+    parser.add_argument("--build-jobs", type=int, default=4,
+                        help="parallel compiler jobs per build host (default: 4)")
+    parser.add_argument("--build-timeout", type=int, default=1200,
+                        help="timeout in seconds per host for configure or build (default: 1200)")
     parser.add_argument("--bootstrap", action="store_true",
                         help="install missing Ubuntu/Debian build and memcached packages (requires sudo -n)")
     parser.add_argument("--identity")
@@ -373,6 +394,8 @@ def main():
         parser.error("invalid repeats, updates, or duplicate selections")
     if not 1 <= args.outstanding_per_client <= min(MAX_OUTSTANDING, args.updates):
         parser.error(f"--outstanding-per-client must be between 1 and {min(MAX_OUTSTANDING, args.updates)}")
+    if args.build_jobs < 1 or args.build_timeout < 1:
+        parser.error("build jobs and build timeout must be positive")
     if not 1024 <= args.first_port or args.first_port + 2 * args.repeats * len(backends) * len(workloads) > 65536:
         parser.error("trial ports do not fit")
     trials = list(plan(backends, workloads, args.repeats, args.first_port))
@@ -402,7 +425,8 @@ def main():
     write_json(meta / "source.json", {"lock": current, "lock_dirty": bool(dirty),
                "sherman": SHERMAN_REV, "cityhash": CITYHASH_REV, "sherman_patch_sha256": patch,
                "compiler": args.compiler, "writers": writers,
-               "outstanding_per_client": args.outstanding_per_client})
+               "outstanding_per_client": args.outstanding_per_client,
+               "build_jobs": args.build_jobs, "build_timeout": args.build_timeout})
     if dirty:
         (meta / "worktree.diff").write_text(subprocess.check_output(
             ["git", "diff", "HEAD"], cwd=ROOT, text=True))
@@ -423,7 +447,8 @@ def main():
         remote.command(topo.by_id(cache_host),
                        "command -v memcached || { echo 'Install memcached on this node or rerun with --bootstrap.' >&2; exit 1; }",
                        operation="Sherman memcached check")
-        stage(remote, active, fixtures, servers, deploy, args.compiler, meta)
+        stage(remote, active, fixtures, servers, deploy, args.compiler, meta,
+              args.build_jobs, args.build_timeout)
         with (out / "summary.csv").open("w", newline="") as stream:
             writer = None
             for backend, workload, repeat, cache_port, lock_port in trials:

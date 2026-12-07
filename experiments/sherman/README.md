@@ -21,6 +21,8 @@ memcached on the first lock host. On Ubuntu or Debian, add `--bootstrap`
 to let the runner install the missing build and memcached packages on the
 participating hosts. This requires root or noninteractive sudo. Install
 Git, rsync, Python, and Matplotlib on the controller before running.
+Pass `--bootstrap` when increasing the client count to include writers that
+still need setup.
 
 For manual setup on Ubuntu 20.04, install these on every build host:
 
@@ -45,6 +47,11 @@ fixture requires an InfiniBand LID. Keep the experiment clocks within the
 configured HaMu bound of 1 ms. The default lease in this fixture is 50 ms
 with a 5 ms check-to-completion work bound. A grant without enough time or an
 observed overrun fails the trial.
+
+The runner configures all build hosts before compiling any binaries. Use
+`--build-jobs 2` to reduce compiler parallelism per host. The default timeout
+is 1,200 seconds per host for each configure or build phase. Override it
+with `--build-timeout`.
 
 Print the plan without contacting CloudLab:
 
@@ -75,6 +82,7 @@ only this setting to compare offered concurrency:
 
     python3 -u experiments/sherman/run_sherman.py \
       --topology experiments/topologies/apt13.json --client-count 10 \
+      --bootstrap --build-jobs 2 \
       --outstanding-per-client 16 --backend native --backend declock --backend hamu \
       --workload zipf --repeats 1
 
@@ -99,6 +107,6 @@ To regenerate the figure after extraction, run:
 
     python3 /path/to/extracted-run/plot_sherman.py /path/to/extracted-run
 
-The plot pools both writers' latencies within each trial. Throughput divides
-the combined update count by the longer writer interval. Bars and whiskers
+The plot pools all writers' latencies within each trial. Throughput divides
+the combined update count by the longest writer interval. Bars and whiskers
 show the trial median and observed min–max.

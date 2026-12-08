@@ -125,9 +125,9 @@ loads. The archive includes `throughput-vs-latency.png`,
 updates and the maximum p99 across writer hosts. With multiple repeats the
 plot uses medians of each trial metric. To regenerate the plot from the
 archive, pass its extracted directory to `plot_latency_sweep.py`.
-Each latency sweep also generates a compact two-row paper PDF for each
-rank order present (`sherman-sequential-paper.pdf` or
-`sherman-shuffled-paper.pdf`). The archive includes both plotters.
+Each latency sweep also generates a compact two-row paper figure in PDF and
+300-dpi PNG for each rank order present (`sherman-sequential-paper` or
+`sherman-shuffled-paper`). The archive includes both plotters.
 To regenerate the paper figure from the extracted archive, run:
 
     python3 extracted-run/plot_sherman_paper.py extracted-run

@@ -63,7 +63,8 @@ def plot_order(directory, order, mixes, loads, points):
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.534, 0.985),
                ncol=len(BACKENDS), frameon=False, handlelength=1.8)
-    fig.savefig(directory / f"sherman-{order}-paper.pdf")
+    for extension in ("pdf", "png"):
+        fig.savefig(directory / f"sherman-{order}-paper.{extension}", dpi=300)
     plt.close(fig)
 
 

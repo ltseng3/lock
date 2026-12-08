@@ -9,10 +9,12 @@
 #include <cstddef>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 namespace lock {
 namespace {
@@ -54,6 +56,12 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() ||
          (cfg_.critical_section_ops && !cfg_.handoff_read_percent)))
         throw std::invalid_argument("Handoff local cohorts require fixed deadlines and an empty or read workload");
+    if ((cfg_.write_crash_stamp && !cfg_.write_crash_after_ms) ||
+        (cfg_.write_crash_after_ms &&
+         (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() || cfg_.lock_count != 1 ||
+          cfg_.critical_section_ops != 1 || ops_.size() != 1 || cfg_.handoff_local_cohort_max ||
+          cfg_.handoff_read_percent != (cfg_.write_crash_stamp ? 0 : 100))))
+        throw std::invalid_argument("write-crash audit requires fixed Handoff and one single-lock slot");
     if (!cfg_.lock_count || cfg_.lock_count > kMaxBenchmarkLocks)
         throw std::invalid_argument("locks must be 1..10000");
     if (cfg_.handoff_local_cohort_max)
@@ -176,12 +184,27 @@ void ClientEngine::begin_critical_section(size_t slot) {
     if (op.read_only) {
         op.phase = Phase::Reading;
         const auto offset = rdma::kDataOffset + op.lock * sizeof(uint64_t);
+        const auto before_read = write_crash_ns_ ? HandoffDeadline::now() : 0;
         net_.read_word(cfg_.replicas.back(), op.data_value, offset, track(slot, Purpose::DataRead));
+        if (write_crash_ns_) {
+            if (read_trace_begin_ns_ <= before_read && before_read < read_trace_end_ns_)
+                protected_read_starts_.push_back({op.position, before_read, HandoffDeadline::now()});
+        }
         return;
     }
     op.phase = Phase::Writing;
     op.writes_remaining = static_cast<uint8_t>(cfg_.critical_section_ops);
     *op.data_value = op.request;
+    if (cfg_.write_crash_stamp && HandoffDeadline::now() >= write_crash_ns_) {
+        *op.data_value |= kCrashWriteTag;
+        const auto before_post = HandoffDeadline::now();
+        post_data_write(slot);
+        const auto before_kill = HandoffDeadline::now();
+        *cfg_.write_crash_stamp = {op.request, op.position, before_post, before_kill};
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        ::kill(::getpid(), SIGKILL);
+        throw std::runtime_error("write-crash self-SIGKILL returned");
+    }
     post_data_write(slot);
 }
 void ClientEngine::post_data_write(size_t slot) {
@@ -732,6 +755,13 @@ void ClientEngine::run() {
     if (!barrier) throw std::runtime_error("client start barrier timeout");
     const auto start = Clock::now();
     measurement_start_unix_ns_ = HandoffDeadline::now() + cfg_.warmup_seconds * 1'000'000'000;
+    if (cfg_.write_crash_after_ms) {
+        write_crash_ns_ = measurement_start_unix_ns_ - cfg_.warmup_seconds * 1'000'000'000 +
+                          cfg_.write_crash_after_ms * 1'000'000;
+        read_trace_begin_ns_ = write_crash_ns_ - 100'000'000;
+        read_trace_end_ns_ = write_crash_ns_ + 250'000'000;
+        if (!cfg_.write_crash_stamp) protected_read_starts_.reserve(131072);
+    }
     if (cfg_.recovery_trace)
         trace_buckets_.resize(cfg_.duration_seconds * (1'000'000'000 / kTraceBucketNs));
     if (cfg_.deadline.enabled()) std::cout << "HANDOFF_CLIENT_STARTED" << std::endl;
@@ -782,6 +812,17 @@ void ClientEngine::run() {
         if (stop_sent_ && server_stopped_) break;
     }
     if (!awaited_.empty()) throw std::runtime_error("outstanding CQEs at completion");
+    if (write_crash_ns_) {
+        if (cfg_.write_crash_stamp) throw std::runtime_error("write-crash trigger never fired");
+        std::cout << "PROTECTED_READ_STARTS {\"begin_ns\":" << read_trace_begin_ns_
+                  << ",\"end_ns\":" << read_trace_end_ns_ << ",\"starts\":[";
+        const char* separator = "";
+        for (const auto& [position, before, after] : protected_read_starts_) {
+            std::cout << separator << '[' << position << ',' << before << ',' << after << ']';
+            separator = ",";
+        }
+        std::cout << "]}" << std::endl;
+    }
     print_result();
 }
 void ClientEngine::print_result() {

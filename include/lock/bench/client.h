@@ -1,6 +1,7 @@
 #pragma once
 #include "lock/bench/workload.h"
 #include "lock/bench/latency_samples.h"
+#include "lock/bench/write_crash.h"
 #include "lock/locks/backend.h"
 #include "lock/locks/handoff_deadline.h"
 #include "lock/rdma/transport.h"
@@ -38,6 +39,8 @@ struct ClientConfig {
     bool recovery_trace = false;
     uint64_t handoff_read_percent = 0;
     uint64_t handoff_local_cohort_max = 0;
+    uint64_t write_crash_after_ms = 0;
+    WriteCrashStamp* write_crash_stamp = nullptr;
 };
 class ClientEngine {
 public:
@@ -161,6 +164,9 @@ private:
     uint64_t promotion_gap_ns_ = 0;
     static constexpr uint64_t kTraceBucketNs = 10'000'000;
     uint64_t measurement_start_unix_ns_ = 0;
+    uint64_t write_crash_ns_ = 0;
+    uint64_t read_trace_begin_ns_ = 0, read_trace_end_ns_ = 0;
+    std::vector<std::array<uint64_t, 3>> protected_read_starts_;
     std::vector<uint64_t> trace_buckets_;
     size_t skipped_ = 0, abandoned_ = 0, fallback_ = 0, completed_after_promotion_ = 0;
     uint64_t handoffs_sent_ = 0;

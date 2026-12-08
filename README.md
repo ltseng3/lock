@@ -354,6 +354,21 @@ same word. The client waits for each WRITE completion before posting the
 next write or releasing the lock. For fixed-deadline Handoff, the protected
 work bound covers the full sequence.
 
+To audit a client crash at a protected WRITE on one contended lock:
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign protected-write-crash \
+    --topology experiments/topologies/apt8.json --repetitions 10
+```
+
+The last client posts a tagged WRITE and self-SIGKILLs before polling for
+its completion. Surviving clients issue READs so the tagged word remains
+observable even if it arrives late. The data replica records a visibility
+interval by sampling that word. Each manifest reports the first successor's
+READ post interval and classifies the visibility relative to the crash and
+successor with the configured clock-error bound. Overlapping time bounds
+are reported as uncertain. The `UPLOAD` line gives the results archive.
+
 #### Tuning the exclusive baselines
 
 | Suite key | Default | A/B settings |

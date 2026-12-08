@@ -4,7 +4,10 @@
 #include "lock/rdma/transport.h"
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
 namespace {
 std::vector<lock::NodeId> ids(const std::vector<std::string>& list) {
     std::vector<lock::NodeId> result;
@@ -73,6 +76,26 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("handoff-release-markers must be all or leader (fixed-deadline only)");
         cfg.leader_only_markers = marker_target == "leader";
         cfg.recovery_trace = opt.number("handoff-recovery-trace", 0) != 0;
+        cfg.write_crash_after_ms = opt.number("handoff-write-crash-after-ms", 0);
+        if (cfg.write_crash_after_ms &&
+            (cfg.write_crash_after_ms < 100 ||
+             cfg.write_crash_after_ms + 250 >= (cfg.warmup_seconds + cfg.duration_seconds) * 1000))
+            throw std::invalid_argument("write-crash audit window must be inside the trial");
+        const auto unmap = [](lock::WriteCrashStamp* ptr) { ::munmap(ptr, sizeof(*ptr)); };
+        std::unique_ptr<lock::WriteCrashStamp, decltype(unmap)> stamp(nullptr, unmap);
+        if (opt.has("handoff-write-crash-stamp-fd")) {
+            const auto fd = opt.number("handoff-write-crash-stamp-fd", 0);
+            struct stat status{};
+            if (fd > std::numeric_limits<int>::max() ||
+                ::fstat(static_cast<int>(fd), &status) != 0 ||
+                status.st_size != static_cast<off_t>(sizeof(lock::WriteCrashStamp)))
+                throw std::invalid_argument("invalid write-crash stamp file descriptor");
+            const auto address = ::mmap(nullptr, sizeof(lock::WriteCrashStamp), PROT_READ | PROT_WRITE,
+                                        MAP_SHARED, static_cast<int>(fd), 0);
+            if (address == MAP_FAILED) throw std::runtime_error("cannot map write-crash stamp");
+            stamp.reset(std::construct_at(static_cast<lock::WriteCrashStamp*>(address)));
+            cfg.write_crash_stamp = stamp.get();
+        }
         if (cfg.deadline.enabled()) {
             if (cfg.backend != lock::Backend::Handoff || cfg.replicas.size() != 3 ||
                 cfg.handoff_gc || cfg.handoff_peer_read)

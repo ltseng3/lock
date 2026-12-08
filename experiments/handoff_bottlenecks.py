@@ -206,6 +206,13 @@ def protected_write_suites(repetitions: int, *, one_lock: bool = False):
             yield f"{backend}-cs{ops}{suffix}", dict(suite, critical_section_ops=ops)
 
 
+def protected_write_crash_suite(repetitions: int, topology: Topology):
+    base = json.loads((ROOT / "experiments/suites/fixed-handoff-client-crash.json").read_text())
+    fixed = dict(base["fixed_handoff"], victim=topology.clients[-1], client_crash_on_write=True)
+    return dict(base, workers=[1], outstanding=[1], fixed_handoff=fixed,
+                repetitions=repetitions, wait_for_client_exit=True, handoff_recovery_trace=True)
+
+
 def write_client_subset(path: Path, source: Path, count: int) -> None:
     topology = json.loads(source.read_text())
     topology["clients"] = topology["clients"][:count]
@@ -248,7 +255,7 @@ def main() -> int:
     parser.add_argument("--campaign",
                         choices=("bottlenecks", "peak", "recovery", "resources", "fixed-lanes", "lane-compare",
                                  "retirement-quick", "exclusive-quick", "protected-write",
-                                 "protected-write-one-lock"),
+                                 "protected-write-one-lock", "protected-write-crash"),
                         default="bottlenecks", help="Choose the experiment sweep")
     parser.add_argument("--recovery-scenario",
                         choices=("none", "client", "follower", "leader", "client-then-leader",
@@ -335,6 +342,11 @@ def main() -> int:
         if len(Topology.load(args.topology).replicas) != 3:
             parser.error(f"the {args.campaign} campaign requires three replicas")
         selected = protected_write_suites(args.repetitions, one_lock=args.campaign.endswith("-one-lock"))
+    elif args.campaign == "protected-write-crash":
+        topo = Topology.load(args.topology)
+        if len(topo.replicas) != 3 or len(topo.clients) < 2:
+            parser.error("the protected-write-crash campaign requires three replicas and at least two clients")
+        selected = [("crash-after-protected-write", protected_write_crash_suite(args.repetitions, topo))]
     else:
         selected = (peak_suites if args.campaign == "peak" else suites)(args.repetitions)
 
@@ -368,7 +380,7 @@ def main() -> int:
             suite_file.write_text(json.dumps(dict(suite, name=name), indent=2) + "\n")
             print(f"CAMPAIGN {name}", flush=True)
             argv = [*command, "--suite", str(suite_file), "--skip-deploy", "--skip-build", "--keep-going"]
-            if not resource_campaign and not protected_writes:
+            if not resource_campaign and not protected_writes and args.campaign != "protected-write-crash":
                 argv.append("--profile-leader")
             if not run_one(argv, output / f"{name}.log", runs):
                 failed.append(name)

@@ -19,6 +19,7 @@ from dataclasses import replace
 
 from cluster import Remote, Topology
 from recovery_control import ClientCrashControl, FollowerCrashControl, RecoveryControl
+from write_crash_audit import audit_write_crash
 from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -152,7 +153,7 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("fixed Handoff release_markers must be all or leader")
     if type(config.get("frontier_coalescing", True)) is not bool:
         raise ValueError("fixed Handoff frontier_coalescing must be a boolean")
-    for key in ("retirement_helper", "batch_release_acks"):
+    for key in ("retirement_helper", "batch_release_acks", "client_crash_on_write"):
         if type(config.get(key, False)) is not bool:
             raise ValueError(f"fixed Handoff {key} must be a boolean")
     for key in ("leader_crash_ms", "client_crash_ms", "follower_crash_ms"):
@@ -166,6 +167,18 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
     if config.get("follower_crash_ms") is not None and any(
             config.get(key) is not None for key in ("leader_crash_ms", "client_crash_ms")):
         raise ValueError("follower crash must run on its own")
+    if config.get("client_crash_on_write"):
+        delay = config.get("client_crash_ms")
+        if (delay is None or delay < 100 or
+                not suite["warmup_seconds"] * 1000 < delay or
+                delay + 250 >= (suite["warmup_seconds"] + suite["duration_seconds"]) * 1000 or
+                config.get("leader_crash_ms") is not None or
+                suite.get("locks", 1000) != 1 or suite.get("critical_section_ops", 1) != 1 or
+                suite.get("workers", [1]) != [1] or suite.get("outstanding") != [1] or
+                read_percent != 0 or cohort_max != 0 or not trace or
+                not suite.get("wait_for_client_exit", False)):
+            raise ValueError("write-crash audit requires one slot per client on one lock, "
+                             "local traces, and a client-only crash during measurement")
 
 
 def leader_profile_enabled(suite: dict, case: dict) -> bool:
@@ -229,10 +242,16 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
         if node.role == "replica":
             common.append(arg("handoff-frontier-coalescing", int(fixed.get("frontier_coalescing", True))))
             common.append(arg("handoff-retirement-helper", int(fixed.get("retirement_helper", False))))
+            if fixed.get("client_crash_on_write") and node.id == topo.replicas[-1]:
+                common.append(arg("handoff-watch-crash-write", 1))
         if node.role == "client":
             common.append(arg("handoff-marker-batch", suite.get("handoff_marker_batch", 1)))
             common.append(arg("handoff-release-markers", fixed.get("release_markers", "all")))
-            common.append(arg("handoff-read-percent", case.get("handoff_read_percent", 0)))
+            read_percent = case.get("handoff_read_percent", 0)
+            if fixed.get("client_crash_on_write"):
+                common.append(arg("handoff-write-crash-after-ms", fixed["client_crash_ms"]))
+                read_percent = 0 if node.id == fixed["victim"] else 100
+            common.append(arg("handoff-read-percent", read_percent))
             common.append(arg("handoff-local-cohort-max", case.get("handoff_local_cohort_max", 0)))
             if suite.get("handoff_recovery_trace", False):
                 common.append(arg("handoff-recovery-trace", 1))
@@ -420,7 +439,10 @@ def launch_trial(remote, topo, suite, case, remote_dir, folder, name, smoke, sta
     timeout = min(120, suite.get("watchdog_seconds", 90))
     with ExitStack() as stack:
         leader = stack.enter_context(RecoveryControl(target, topo.replicas, leader_delay, timeout)) if leader_delay else None
-        client = stack.enter_context(ClientCrashControl(target, fixed["victim"], client_delay, timeout)) if client_delay else None
+        client = stack.enter_context(
+            ClientCrashControl(target, fixed["victim"], client_delay, timeout,
+                               on_write=fixed.get("client_crash_on_write", False))
+        ) if client_delay else None
         follower = stack.enter_context(
             FollowerCrashControl(target, topo.replicas[1], follower_delay, timeout)
         ) if follower_delay else None
@@ -606,7 +628,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                 ops = case["critical_section_ops"]
                 if exclusive and ops and record.get("data_node") != manifest["data_node"]:
                     raise ValueError(f"unexpected protected data node from client {node_id}")
-                read_percent = case.get("handoff_read_percent", 0)
+                read_percent = 100 if fixed.get("client_crash_on_write") else case.get("handoff_read_percent", 0)
                 cohort_max = case.get("handoff_local_cohort_max", 0)
                 reads = record.get("protected_reads", 0)
                 borrowed_reads = record.get("borrowed_reads", 0)
@@ -672,6 +694,17 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
             manifest["total_completed"] = manifest["summary"]["completed"]
             manifest["aggregate_goodput_pairs_per_second"] = (
                 manifest["summary"]["aggregate_pairs_per_second"])
+            if fixed.get("client_crash_on_write"):
+                fault = injection["client"]
+                audit = audit_write_crash(logs, fault, manifest["data_node"], survivors,
+                                          fixed["clock_error_us"])
+                audit["post_crash_progress"] = follower_progress(results, fault["kill_unix_ns"])
+                manifest["protected_write_crash"] = audit
+                print("PROTECTED_WRITE_CRASH", json.dumps(audit), flush=True)
+                if audit["relative_to_successor"] == "after_read_post":
+                    raise ValueError("tagged write observed after the first successor posted its protected READ")
+                if not audit["post_crash_progress"]["passed"]:
+                    raise ValueError("not all survivors completed operations after the write crash")
             if "follower" in injection and suite.get("handoff_recovery_trace", False):
                 result = follower_progress(results, injection["follower"]["kill_unix_ns"])
                 manifest["follower_progress"] = result

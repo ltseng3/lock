@@ -10,7 +10,8 @@ from cluster import Remote, Topology
 from unittest import mock
 import tempfile
 from run import cases, follower_progress, process_command, run_case, validate_fixed_handoff, wait_for
-from handoff_bottlenecks import protected_write_suites, recovery_suites
+from handoff_bottlenecks import protected_write_crash_suite, protected_write_suites, recovery_suites
+from write_crash_audit import audit_write_crash
 
 class TestExperiment(unittest.TestCase):
     def setUp(self):
@@ -22,6 +23,39 @@ class TestExperiment(unittest.TestCase):
         command = process_command(self.topo, self.topo.by_id(4), suite, {}, smoke=True)
         self.assertEqual(command[0], "./build/lock_rdma_smoke")
         self.assertFalse(any(arg.startswith("--handoff-") for arg in command))
+
+    def test_write_crash_keeps_the_data_word_unchanged_after_the_victim(self):
+        suite = protected_write_crash_suite(1, self.topo)
+        validate_fixed_handoff(self.topo, suite)
+        case = next(cases(suite))
+        argv = {node.id: process_command(self.topo, node, suite, case) for node in self.topo.nodes}
+        self.assertIn("--handoff-read-percent=0", argv[8])
+        self.assertIn("--handoff-read-percent=100", argv[4])
+        self.assertIn("--handoff-watch-crash-write=1", argv[3])
+        self.assertNotIn("--handoff-watch-crash-write=1", argv[1])
+        with self.assertRaisesRegex(ValueError, "one slot"):
+            validate_fixed_handoff(self.topo, dict(suite, outstanding=[2]))
+
+    def test_write_crash_audit_respects_clock_uncertainty(self):
+        fault = {"request": 73, "position": 10, "before_post_ns": 10_000_000,
+                 "kill_unix_ns": 10_010_000, "exit_unix_ns": 20_000_000}
+        logs = {
+            4: 'PROTECTED_READ_STARTS {"begin_ns":5000000,"end_ns":200000000,'
+               '"starts":[[14,62000000,62001000]]}\n',
+            5: 'PROTECTED_READ_STARTS {"begin_ns":5000000,"end_ns":200000000,'
+               '"starts":[[12,60000000,60001000]]}\n',
+        }
+        for bounds, crash, successor in (
+            ((10_005_000, 10_015_000), "uncertain", "before_read_post"),
+            ((22_001_000, 22_050_000), "after_exit_observed", "before_read_post"),
+            ((62_100_000, 63_000_000), "after_exit_observed", "after_read_post"),
+        ):
+            logs[3] = "PROTECTED_WRITE_WATCH_READY 1000000\nPROTECTED_WRITE_VISIBLE " + json.dumps(
+                dict(request=73, last_not_seen_ns=bounds[0], first_seen_ns=bounds[1]))
+            audit = audit_write_crash(logs, fault, 3, [4, 5], 1000)
+            self.assertEqual(audit["relative_to_crash"], crash)
+            self.assertEqual(audit["relative_to_successor"], successor)
+            self.assertEqual(audit["first_successor"]["node"], 5)
 
     def test_reader_cohort_launch_and_validation(self):
         suite = json.loads((ROOT / "experiments/suites/fixed-handoff-reader-cohort.json").read_text())

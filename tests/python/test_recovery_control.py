@@ -142,6 +142,32 @@ class TestRecoveryControl(unittest.TestCase):
                             process.terminate()
                             process.wait(timeout=5)
 
+    def test_client_self_crash_preserves_write_receipt(self):
+        code = (
+            "import os, signal, struct, sys, time\n"
+            "fd=int(sys.argv[1].split('=')[1])\n"
+            "now=time.time_ns()\n"
+            "os.write(fd, struct.pack('=QQQQ', (5<<48)|7, 12, now, now+1))\n"
+            "os.kill(os.getpid(), signal.SIGKILL)\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with ClientCrashControl("127.0.0.1", 5, 100, 5, on_write=True) as control:
+                argv = control.agent_command(5, directory, [sys.executable, "-u", "-c", code])
+                with subprocess.Popen(argv, cwd=ROOT, stderr=subprocess.PIPE) as process:
+                    try:
+                        control.arm()
+                        result = control.crash()
+                        self.assertEqual(result["mode"], "client_after_protected_write_post")
+                        self.assertEqual(result["request"], (5 << 48) | 7)
+                        self.assertEqual(result["position"], 12)
+                        self.assertEqual(result["kill_unix_ns"] - result["before_post_ns"], 1)
+                        _, error = process.communicate(timeout=5)
+                        self.assertEqual(process.returncode, 0, error.decode())
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            process.wait(timeout=5)
+
     def test_reject_invalid_membership(self):
         with self.assertRaises(ValueError):
             RecoveryControl("127.0.0.1", (1, 2, 2), 100, 1)

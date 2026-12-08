@@ -1,4 +1,5 @@
 #include "lock/config.h"
+#include "lock/bench/write_crash.h"
 #include "lock/locks/backend.h"
 #include "lock/locks/handoff_state.h"
 #include <atomic>
@@ -12,6 +13,8 @@
 #include "lock/rdma/transport.h"
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -19,6 +22,26 @@
 #include <vector>
 
 namespace {
+void watch_fault_write(std::stop_token stop, uint64_t& data) {
+    std::atomic_ref<uint64_t> word(data);
+    uint64_t previous = 0;
+    std::printf("PROTECTED_WRITE_WATCH_READY %" PRIu64 "\n", lock::HandoffDeadline::now());
+    std::fflush(stdout);
+    while (!stop.stop_requested()) {
+        const auto before_read = lock::HandoffDeadline::now();
+        const auto value = word.load(std::memory_order_acquire);
+        if (value & lock::kCrashWriteTag) {
+            const auto after_read = lock::HandoffDeadline::now();
+            std::printf("PROTECTED_WRITE_VISIBLE {\"request\":%" PRIu64
+                        ",\"last_not_seen_ns\":%" PRIu64 ",\"first_seen_ns\":%" PRIu64 "}\n",
+                        value & ~lock::kCrashWriteTag, previous, after_read);
+            std::fflush(stdout);
+            return; // Surviving clients only read this word, so the tagged value persists.
+        }
+        previous = before_read;
+    }
+}
+
 std::vector<lock::NodeId> ids(const std::vector<std::string>& list) {
     std::vector<lock::NodeId> out;
     for (const auto& item : list) {
@@ -69,6 +92,11 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("invalid leader batch size");
         const auto deadline = lock::handoff_deadline_options(opt);
         const bool fixed = deadline.enabled();
+        const auto watch_write = opt.number("handoff-watch-crash-write", 0);
+        if (watch_write > 1 || (watch_write &&
+            (!fixed || backend != lock::Backend::Handoff || cfg.self != replicas.back() ||
+             replicas.size() != 3 || lock_count != 1)))
+            throw std::invalid_argument("write-crash observer requires the fixed Handoff data replica and one lock");
         const auto coalesce_frontiers = opt.number("handoff-frontier-coalescing", fixed ? 1 : 0);
         if (coalesce_frontiers > 1 || (coalesce_frontiers && !fixed))
             throw std::invalid_argument("handoff-frontier-coalescing requires fixed Handoff and 0 or 1");
@@ -98,6 +126,11 @@ int main(int argc, char** argv) {
         lock::rdma::Transport net(cfg);
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;
+        std::jthread write_watcher;
+        if (watch_write) {
+            auto* data = static_cast<uint64_t*>(net.at(lock::rdma::kDataOffset, sizeof(uint64_t)));
+            write_watcher = std::jthread(watch_fault_write, std::ref(*data));
+        }
         if (backend == lock::Backend::Mu || backend == lock::Backend::Handoff) {
             std::vector<uint64_t> recovered;
             if (fixed && !leader)

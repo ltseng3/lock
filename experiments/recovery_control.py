@@ -15,8 +15,13 @@ from pathlib import Path
 import secrets
 import signal
 import socket
+import struct
 import subprocess
+import tempfile
 import time
+
+
+WRITE_CRASH_STAMP = struct.Struct("=QQQQ")
 
 
 class Channel:
@@ -206,8 +211,29 @@ class VictimCrashControl(_CrashControl):
 
 
 class ClientCrashControl(VictimCrashControl):
-    def __init__(self, address, victim, delay_ms, timeout):
+    def __init__(self, address, victim, delay_ms, timeout, on_write=False):
         super().__init__(address, victim, delay_ms, timeout, "client", "HANDOFF_CLIENT_STARTED")
+        self.on_write = on_write
+
+    def agent_command(self, node_id, folder, argv):
+        command = super().agent_command(node_id, folder, argv)
+        if self.on_write:
+            command.insert(command.index("--"), "--crash-on-write")
+        return command
+
+    def crash(self):
+        if not self.on_write:
+            return super().crash()
+        victim = self.participants[0]
+        event = self.channels[victim].receive()
+        if (event.get("kind") != "write_crashed" or event.get("node") != victim or
+                event.get("returncode") != -signal.SIGKILL or event["request"] >> 48 != victim or
+                not 0 < event["before_post_ns"] <= event["kill_unix_ns"] <= event["exit_unix_ns"]):
+            raise RuntimeError("invalid write-crash receipt")
+        return {"mode": "client_after_protected_write_post", "failed": victim,
+                "configured_delay_ms": self.delay_ms,
+                **{key: event[key] for key in ("request", "position", "before_post_ns",
+                                                "kill_unix_ns", "exit_unix_ns", "returncode")}}
 
 
 class FollowerCrashControl(VictimCrashControl):
@@ -231,11 +257,12 @@ def observe_start(proc, log, timeout, marker=b"MU_SERVICE_STARTED"):
 
 
 def supervise(host, port, token, node, folder, timeout, argv,
-              start_marker="MU_SERVICE_STARTED"):
+              start_marker="MU_SERVICE_STARTED", crash_on_write=False):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     proc = None
     channel = None
+    stamp = None
     log = folder / "node.log"
     pid = folder / "pid"
     supervisor_pid = folder / "control.pid"
@@ -251,11 +278,29 @@ def supervise(host, port, token, node, folder, timeout, argv,
                 (type(delay) is not int or delay != trial_delay))):
             raise RuntimeError("invalid supervisor arm")
         channel.sock.settimeout(timeout + trial_delay / 1000)
+        pass_fds = ()
+        if crash_on_write:
+            if delay is None:
+                raise RuntimeError("only the victim can crash after a write")
+            stamp = tempfile.TemporaryFile(dir=folder)
+            stamp.truncate(WRITE_CRASH_STAMP.size)
+            pass_fds = (stamp.fileno(),)
+            argv = [*argv, f"--handoff-write-crash-stamp-fd={stamp.fileno()}"]
         with log.open("wb") as output:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                                    stdout=output, stderr=subprocess.STDOUT)
+                                    stdout=output, stderr=subprocess.STDOUT, pass_fds=pass_fds)
         pid.write_text(str(proc.pid) + "\n")
-        if delay is not None:
+        if crash_on_write:
+            code = proc.wait()
+            exit_wall = time.time_ns()
+            if code != -signal.SIGKILL:
+                raise RuntimeError(f"write-crash victim exited with status {code}")
+            stamp.seek(0)
+            request, position, post, kill = WRITE_CRASH_STAMP.unpack(stamp.read())
+            channel.send({"kind": "write_crashed", "node": node, "returncode": code,
+                          "request": request, "position": position, "before_post_ns": post,
+                          "kill_unix_ns": kill, "exit_unix_ns": exit_wall})
+        elif delay is not None:
             start = observe_start(proc, log, timeout, start_marker.encode())
             target = start + delay * 1_000_000
             # Local monotonic timer; no remote log polling or SSH at failure.
@@ -312,6 +357,8 @@ def supervise(host, port, token, node, folder, timeout, argv,
                 pid.unlink()
         if channel is not None:
             channel.close()
+        if stamp is not None:
+            stamp.close()
         if supervisor_pid.exists() and supervisor_pid.read_text().strip() == str(os.getpid()):
             supervisor_pid.unlink()
 
@@ -325,6 +372,7 @@ def main():
     ap.add_argument("--node", type=int, required=True)
     ap.add_argument("--folder", required=True)
     ap.add_argument("--timeout", type=float, required=True)
+    ap.add_argument("--crash-on-write", action="store_true")
     ap.add_argument("--start-marker", choices=("MU_SERVICE_STARTED", "HANDOFF_SERVICE_STARTED",
                                                               "HANDOFF_CLIENT_STARTED", "READY node="),
                     default="MU_SERVICE_STARTED")
@@ -338,7 +386,7 @@ def main():
         raise SystemExit("supervisor terminated")
     signal.signal(signal.SIGTERM, terminate)
     supervise(args.host, args.port, args.token, args.node, args.folder,
-              args.timeout, argv, args.start_marker)
+              args.timeout, argv, args.start_marker, args.crash_on_write)
 
 
 if __name__ == "__main__":

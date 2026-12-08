@@ -24,6 +24,7 @@ struct Settings {
     Protocol protocol;
     NodeId memory;
     NodeId data_node;
+    size_t critical_section_ops;
     size_t workers;
     size_t outstanding;
     size_t locks;
@@ -73,7 +74,8 @@ Message ready_message(NodeId self, const Settings& settings) {
     ready.request = settings.outstanding;
     ready.lock_id = settings.warmup.count();
     ready.deadline_ns = duration_cast<nanoseconds>(settings.duration).count();
-    ready.lane = settings.distribution_id | (settings.data_node << 8);
+    ready.lane = settings.distribution_id | (settings.data_node << 8) |
+                 (static_cast<uint32_t>(settings.critical_section_ops) << 16);
     ready.other = settings.seed;
     return ready;
 }
@@ -139,7 +141,8 @@ void wait_from_memory(rdma::Transport& net, NodeId memory, Kind expected, second
 template<Protocol protocol>
 void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
     Client<protocol> engine(net, settings.memory, settings.slots(), layout,
-                            settings.retry_base_ns, settings.seed, settings.data_node);
+                            settings.retry_base_ns, settings.seed, settings.data_node,
+                            settings.critical_section_ops);
     std::vector<LockPicker> pickers;
     pickers.reserve(settings.workers);
     for (size_t i = 0; i < settings.workers; ++i)
@@ -194,9 +197,9 @@ void run_client(rdma::Transport& net, const Settings& settings, Layout layout) {
               << "\",\"node\":" << net.self() << ",\"workers\":" << settings.workers
               << ",\"outstanding_per_worker\":" << settings.outstanding
               << ",\"locks\":" << settings.locks << ",\"distribution\":\"" << settings.distribution
-              << "\",\"critical_section_ops\":" << (settings.data_node != 0) << ",\"handoff_gc\":0"
+              << "\",\"critical_section_ops\":" << settings.critical_section_ops << ",\"handoff_gc\":0"
               << ",\"data_node\":" << settings.data_node
-              << ",\"protected_writes\":" << (settings.data_node ? samples.size() : 0)
+              << ",\"protected_writes\":" << settings.critical_section_ops * samples.size()
               << ",\"seed\":" << settings.seed << ",\"measurement_seconds\":" << settings.duration.count()
               << ",\"measurement_start_unix_ns\":" << measurement_start_unix_ns
               << ",\"latency_sample_capacity\":" << samples.capacity()
@@ -245,13 +248,15 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("retry and prefetch options require their matching backend");
 
         const auto memory = static_cast<NodeId>(bounded(opt, "memory-node", 1, 1, 255));
-        const bool protected_write = bounded(opt, "critical-section-ops", 0, 0, 1) != 0;
+        const auto section_ops = bounded(opt, "critical-section-ops", 0, 0, kMaxCriticalSectionOps);
+        const bool protected_write = section_ops != 0;
         if ((protected_write && backend != "declock") || (!protected_write && opt.has("data-node")))
-            throw std::invalid_argument("a data node requires DecLock with --critical-section-ops=1");
+            throw std::invalid_argument("a data node requires DecLock with a nonzero --critical-section-ops");
         const Settings settings{
             backend == "declock" ? Protocol::DecLock : Protocol::ShiftLock,
             memory,
             protected_write ? static_cast<NodeId>(bounded(opt, "data-node", memory, 1, 255)) : 0,
+            static_cast<size_t>(section_ops),
             static_cast<size_t>(bounded(opt, "workers", 1, 1, kMaxWorkers)),
             static_cast<size_t>(bounded(opt, "outstanding", 1, 1, kMaxWorkers)),
             static_cast<size_t>(bounded(opt, "locks", 1, 1, 10000000)),

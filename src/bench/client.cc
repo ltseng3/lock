@@ -40,12 +40,15 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
     if (cfg_.workers < 1 || cfg_.workers > 16 ||
         cfg_.outstanding * cfg_.workers > 512)
         throw std::invalid_argument("workers * outstanding must be 1..512");
-    if (cfg_.critical_section_ops > 1)
-        throw std::invalid_argument("critical-section-ops must be 0 or 1");
+    if (cfg_.critical_section_ops > kMaxCriticalSectionOps)
+        throw std::invalid_argument("critical-section-ops must be 0..4");
+    if (cfg_.critical_section_ops > 1 &&
+        (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled()))
+        throw std::invalid_argument("multiple protected writes require fixed-deadline Handoff");
     if (cfg_.handoff_read_percent > 100 || cfg_.handoff_local_cohort_max > 16)
         throw std::invalid_argument("Handoff read percent must be 0..100 and cohort cap 0..16");
     if (cfg_.handoff_read_percent &&
-        (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() || !cfg_.critical_section_ops))
+        (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() || cfg_.critical_section_ops != 1))
         throw std::invalid_argument("protected reads require fixed-deadline Handoff and critical-section-ops=1");
     if (cfg_.handoff_local_cohort_max &&
         (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() ||
@@ -170,16 +173,21 @@ void ClientEngine::begin_critical_section(size_t slot) {
         empty_sections_.push_back(slot);
         return;
     }
-    const auto offset = rdma::kDataOffset + op.lock * sizeof(uint64_t);
     if (op.read_only) {
         op.phase = Phase::Reading;
+        const auto offset = rdma::kDataOffset + op.lock * sizeof(uint64_t);
         net_.read_word(cfg_.replicas.back(), op.data_value, offset, track(slot, Purpose::DataRead));
         return;
     }
     op.phase = Phase::Writing;
+    op.writes_remaining = static_cast<uint8_t>(cfg_.critical_section_ops);
     *op.data_value = op.request;
-    net_.write(cfg_.deadline.enabled() ? cfg_.replicas.back() : cfg_.replicas.front(), op.data_value, sizeof(uint64_t),
-               offset, track(slot, Purpose::DataWrite));
+    post_data_write(slot);
+}
+void ClientEngine::post_data_write(size_t slot) {
+    const auto& op = ops_[slot];
+    const auto offset = rdma::kDataOffset + op.lock * sizeof(uint64_t);
+    net_.write(data_node(), op.data_value, sizeof(uint64_t), offset, track(slot, Purpose::DataWrite));
 }
 void ClientEngine::finish_empty_sections() {
     // Run before handling the next network event or submitting more work.
@@ -671,9 +679,16 @@ void ClientEngine::handle(const rdma::Completion& c) {
         else throw std::runtime_error("CAS returned invalid lock value");
         break;
     case Purpose::DataWrite:
-        if (c.kind != rdma::CompletionKind::Write || op.phase != Phase::Writing)
+        if (c.kind != rdma::CompletionKind::Write || c.peer != data_node() ||
+            op.phase != Phase::Writing || !op.writes_remaining)
             throw std::runtime_error("invalid data WRITE completion");
-        release(wait.slot);
+        if (--op.writes_remaining) {
+            if (!cfg_.deadline.can_start(HandoffDeadline::now(), op.deadline_ns))
+                throw std::runtime_error("insufficient lease time for remaining protected writes");
+            post_data_write(wait.slot);
+        } else {
+            release(wait.slot);
+        }
         break;
     case Purpose::DataRead:
         if (c.kind != rdma::CompletionKind::Read || c.peer != cfg_.replicas.back() ||
@@ -780,6 +795,7 @@ void ClientEngine::print_result() {
               << ",\"backend\":\"" << name << "\""
               << ",\"locks\":" << cfg_.lock_count
               << ",\"critical_section_ops\":" << cfg_.critical_section_ops
+              << ",\"protected_writes\":" << (completed_ - protected_reads_) * cfg_.critical_section_ops
               << ",\"handoff_read_percent\":" << cfg_.handoff_read_percent
               << ",\"handoff_local_cohort_max\":" << cfg_.handoff_local_cohort_max
               << ",\"protected_reads\":" << protected_reads_

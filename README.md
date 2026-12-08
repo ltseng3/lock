@@ -342,6 +342,18 @@ use the same client hosts, seeds, and timing. Each trial records completed
 pairs and acquisition and full-pair latency. The final `UPLOAD` line gives
 the archive path.
 
+For a single hot lock, sweep 0, 1, 2, and 4 writes per acquisition:
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign protected-write-one-lock \
+    --topology experiments/topologies/apt8.json
+```
+
+This uses 80 outstanding requests on APT8. Each 8-byte write targets the
+same word. The client waits for each WRITE completion before posting the
+next write or releasing the lock. For fixed-deadline Handoff, the protected
+work bound covers the full sequence.
+
 #### Tuning the exclusive baselines
 
 | Suite key | Default | A/B settings |

@@ -25,6 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "experiments/bootstrap_cloudlab.sh"
 RESOURCE_MODES = ("off", "poll", "profile")
 MAX_BENCHMARK_LOCKS = 10_000
+MAX_CRITICAL_SECTION_OPS = 4
 EXCLUSIVE_BACKENDS = {"declock": "declock_cql", "shiftlock": "shiftlock_rc_cas"}
 
 def sha() -> str:
@@ -52,8 +53,8 @@ def cases(suite: dict):
     critical_section_ops = suite.get("critical_section_ops", 1)
     if type(locks) is not int or not 1 <= locks <= MAX_BENCHMARK_LOCKS:
         raise ValueError(f"locks must be an integer in 1..{MAX_BENCHMARK_LOCKS}")
-    if type(critical_section_ops) is not int or critical_section_ops not in (0, 1):
-        raise ValueError("critical_section_ops must be 0 or 1")
+    if type(critical_section_ops) is not int or not 0 <= critical_section_ops <= MAX_CRITICAL_SECTION_OPS:
+        raise ValueError(f"critical_section_ops must be 0..{MAX_CRITICAL_SECTION_OPS}")
     for backend, distribution, workers, outstanding, repeat in itertools.product(
             suite["backends"], suite["distributions"], suite.get("workers", [1]),
             suite["outstanding"], range(suite["repetitions"])):
@@ -67,6 +68,9 @@ def cases(suite: dict):
             raise ValueError("exclusive baselines support at most 256 slots per client")
         if backend == "shiftlock" and critical_section_ops:
             raise ValueError("ShiftLock requires an empty critical section")
+        if critical_section_ops > 1 and backend != "declock" and (
+                backend != "handoff" or not suite.get("fixed_handoff")):
+            raise ValueError("multiple protected writes require DecLock or fixed-deadline Handoff")
         case = dict(backend=backend, distribution=distribution,
                     workers=workers, outstanding=outstanding, repeat=repeat,
                     locks=locks, critical_section_ops=critical_section_ops,
@@ -599,10 +603,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
-                if exclusive and case["critical_section_ops"] and (
-                        record.get("data_node") != manifest["data_node"] or
-                        record.get("protected_writes") != record["completed"]):
-                    raise ValueError(f"invalid protected-write accounting from node {node_id}")
+                ops = case["critical_section_ops"]
+                if exclusive and ops and record.get("data_node") != manifest["data_node"]:
+                    raise ValueError(f"unexpected protected data node from client {node_id}")
                 read_percent = case.get("handoff_read_percent", 0)
                 cohort_max = case.get("handoff_local_cohort_max", 0)
                 reads = record.get("protected_reads", 0)
@@ -618,6 +621,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         (read_percent == 0 and reads != 0) or
                         (read_percent == 100 and reads != record["completed"])):
                     raise ValueError(f"invalid Handoff read or cohort accounting from node {node_id}")
+                if (ops > 1 or (exclusive and ops) or "protected_writes" in record) and (
+                        record.get("protected_writes") != (record["completed"] - reads) * ops):
+                    raise ValueError(f"invalid protected-write accounting from node {node_id}")
                 if (record.get("latency_samples") != record["completed"] or
                         record.get("latency_sample_capacity") != suite["latency_sample_capacity"] or
                         record["completed"] > record["latency_sample_capacity"]):
@@ -742,8 +748,8 @@ def main() -> int:
                     help="Collect remaining trials if a trial fails")
     ap.add_argument("--locks", type=int, choices=range(1, MAX_BENCHMARK_LOCKS + 1),
                     metavar=f"1..{MAX_BENCHMARK_LOCKS}", help="Override number of locks")
-    ap.add_argument("--critical-section-ops", type=int, choices=(0, 1),
-                    help="0: immediate release; 1: one completed 8-byte data operation (default)")
+    ap.add_argument("--critical-section-ops", type=int, choices=range(MAX_CRITICAL_SECTION_OPS + 1),
+                    help="0: immediate release; 1: default; 2..4: sequential protected writes")
     ap.add_argument("--handoff-read-percent", type=int, metavar="0..100",
                     help="percentage of fixed Handoff protected operations that are READs")
     ap.add_argument("--handoff-local-cohort-max", type=int, metavar="0..16",

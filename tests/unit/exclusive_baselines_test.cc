@@ -147,10 +147,10 @@ struct Network {
 
 template<Protocol protocol>
 struct Trial {
-    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0, NodeId data_node = 0)
+    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0, size_t section_ops = 0)
         : layout(protocol, 2, full_ring), fabric(layout), a{fabric, 2, {}}, b{fabric, 3, {}},
-          first(a, 1, 1, layout, retry_base_ns, 1, data_node),
-          second(b, 1, 1, layout, retry_base_ns, 1, data_node) {}
+          first(a, 1, 1, layout, retry_base_ns, 1, section_ops ? 4 : 0, section_ops),
+          second(b, 1, 1, layout, retry_base_ns, 1, section_ops ? 4 : 0, section_ops) {}
 
     Layout layout;
     Fabric fabric;
@@ -190,8 +190,8 @@ void uncontended_paths() {
            !sc.enqueue_retries && !sc.peer_sends, "incorrect uncontended ShiftLock verbs");
 }
 
-void cql_delayed_publication(NodeId data_node = 0) {
-    Trial<Protocol::DecLock> t(false, 0, data_node);
+void cql_delayed_publication(size_t section_ops) {
+    Trial<Protocol::DecLock> t(false, 0, section_ops);
     auto& f = t.fabric;
     f.at(t.layout.header(0)) = uint64_t{2} << kRouteBits;
     f.at(t.layout.entry(0, 3)) = (uint64_t{1} << kRouteBits) | (uint64_t{3} << 8);
@@ -202,12 +202,12 @@ void cql_delayed_publication(NodeId data_node = 0) {
     t.submit_second();
     f.execute(3, Verb::Faa);
     f.deliver(3, CompletionKind::FetchAdd, t.second);
-    if (data_node) {
+    for (size_t i = 0; i < section_ops; ++i) {
         expect(!f.pending(2, Verb::Dequeue) && !f.pending(3, Verb::DataWrite),
                "DecLock released before the write or let a waiter write");
         f.execute(2, Verb::DataWrite);
-        expect(f.data == 3 && !f.pending(2, Verb::Dequeue),
-               "DecLock released before consuming the write completion");
+        expect(f.data == 3 && !f.pending(2, Verb::Dequeue) && !f.pending(2, Verb::DataWrite),
+               "DecLock posted release or another write before consuming the write completion");
         f.deliver(2, CompletionKind::Write, t.first);
     }
     f.execute(2, Verb::Dequeue);
@@ -225,9 +225,10 @@ void cql_delayed_publication(NodeId data_node = 0) {
     expect(!f.pending(3, Verb::Dequeue) && !f.pending(3, Verb::DataWrite),
            "CQL worker reused its slot before the publish CQE");
     f.deliver(3, CompletionKind::Write, t.second);
-    if (data_node) {
+    for (size_t i = 0; i < section_ops; ++i) {
         expect(!f.pending(3, Verb::Dequeue), "handoff skipped the protected write");
         f.execute(3, Verb::DataWrite);
+        expect(!f.pending(3, Verb::DataWrite), "DecLock posted multiple writes together");
         f.deliver(3, CompletionKind::Write, t.second);
         expect(f.data == 4, "successor did not update the protected word");
     }
@@ -284,8 +285,8 @@ void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
 
 int main() {
     uncontended_paths();
-    cql_delayed_publication();
-    cql_delayed_publication(4);
+    for (const size_t section_ops : {0, 1, 2, 4})
+        cql_delayed_publication(section_ops);
     shift_delayed_successor(false, 0);
     shift_delayed_successor(false, 1000);
     shift_delayed_successor(true, 1000);

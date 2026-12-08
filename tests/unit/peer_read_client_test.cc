@@ -368,12 +368,13 @@ struct ClientEngineTestAccess {
         auto after = state.committed({2, mc});
         require(after.size() == 1 && after[0].message.other == 0);
     }
-    static void test_fixed_deadline_handoff() {
+    static void test_fixed_deadline_handoff(size_t section_ops) {
         rdma::Config nc; nc.self = 5;
         rdma::Transport net(nc);
         ClientConfig cfg;
         cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = Backend::Handoff;
         cfg.lock_count = 1;
+        cfg.critical_section_ops = section_ops;
         cfg.deadline = {10'000'000'000, 1'000, 100'000, 0};
         ClientEngine e(net, cfg);
         posted.clear();
@@ -394,10 +395,14 @@ struct ClientEngineTestAccess {
         require(writes() == 0);
         e.handle(receive(order));
         e.handle(receive(grant));
-        require(writes() == 1 && last(rdma::CompletionKind::Write).peer == 3);
         auto& stalled = e.replica_markers_[0];
         stalled.posted = e.marker_credit_;
-        e.handle(done(last(rdma::CompletionKind::Write)));
+        for (size_t i = 0; i < section_ops; ++i) {
+            const auto data = last(rdma::CompletionKind::Write);
+            require(writes() == i + 1 && data.peer == 3 && data.offset == rdma::kDataOffset);
+            require(e.awaited_.size() == 1 && e.handoffs_sent_ == 0);
+            e.handle(done(data));
+        }
         require(message_kind(posted.back().message) == Kind::Handoff && posted.back().peer == 6);
         std::vector<rdma::Completion> copies;
         e.post_replica_markers();
@@ -829,7 +834,8 @@ struct ClientEngineTestAccess {
         test_cas_shard_local_address();
         test_empty_sections();
         test_retirement_gc();
-        test_fixed_deadline_handoff();
+        for (const size_t section_ops : {1, 2, 4})
+            test_fixed_deadline_handoff(section_ops);
         test_promotion_drops_old_marker_destination();
         test_multilane_promotion_waits_for_all_boundaries();
         test_marker_batch_fifo();

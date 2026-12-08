@@ -18,7 +18,7 @@ struct ClientConfig {
     NodeId self = 0;
     std::vector<NodeId> replicas;
     size_t lock_count = 1000;
-    size_t critical_section_ops = 1; // 0: empty; 1: one completed 8-byte operation
+    size_t critical_section_ops = 1; // Number of sequential 8-byte data operations.
     size_t outstanding = 1;
     size_t workers = 1;
     size_t mu_lanes = 1;
@@ -65,6 +65,7 @@ private:
         bool ordered = false;
         bool started = false;
         bool read_only = false;
+        uint8_t writes_remaining = 0;
         size_t next_local = kNoSlot;
         RequestId predecessor = 0;
         RequestId successor = 0;
@@ -194,6 +195,8 @@ private:
     size_t cohort_owner_to_release(size_t slot);
     void post_cas(size_t slot);
     void begin_critical_section(size_t slot);
+    NodeId data_node() const { return cfg_.deadline.enabled() ? cfg_.replicas.back() : cfg_.replicas.front(); }
+    void post_data_write(size_t slot);
     void finish_empty_sections();
     void release(size_t slot);
     void complete(size_t slot);

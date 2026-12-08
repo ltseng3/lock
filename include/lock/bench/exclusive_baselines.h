@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lock/bench/workload.h"
 #include "lock/rdma/transport.h"
 
 #include <algorithm>
@@ -66,11 +67,15 @@ template<Protocol protocol, class Network = rdma::Transport>
 class Client {
 public:
     Client(Network& net, NodeId memory, size_t workers, Layout layout,
-           uint32_t retry_base_ns = 0, uint64_t seed = 1, NodeId data_node = 0)
+           uint32_t retry_base_ns = 0, uint64_t seed = 1, NodeId data_node = 0,
+           size_t critical_section_ops = 0)
         : net_(net), self_(net.self()), memory_(memory), data_node_(data_node), layout_(layout),
-          scratch_words_(layout.scratch_words()), workers_(workers),
+          scratch_words_(layout.scratch_words()), critical_section_ops_(critical_section_ops),
+          workers_(workers),
           retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)) {
         if (!workers || workers > kMaxWorkers || layout.protocol != protocol ||
+            critical_section_ops_ > kMaxCriticalSectionOps ||
+            (data_node_ != 0) != (critical_section_ops_ != 0) ||
             (data_node_ && (protocol != Protocol::DecLock || data_node_ == self_)))
             throw std::invalid_argument("invalid exclusive benchmark client layout");
         scratch_ = static_cast<uint64_t*>(
@@ -166,6 +171,7 @@ private:
         uint64_t ticket = 0;
         uint64_t next_ticket = 0;
         bool grant_seen = false;
+        uint8_t writes_remaining = 0;
         uint64_t generation = 0;
         uint64_t expected = 0;
         unsigned retry_step = 0;
@@ -207,15 +213,20 @@ private:
         if constexpr (protocol == Protocol::DecLock) {
             if (data_node_) {
                 w.phase = Phase::CqlDataWrite;
+                w.writes_remaining = static_cast<uint8_t>(critical_section_ops_);
                 // The enqueue result is no longer needed. Keep this source
                 // registered and untouched until the WRITE completes.
                 *result(slot) = w.ticket + 1;
-                const auto offset = rdma::kDataOffset + w.lock * sizeof(uint64_t);
-                net_.write(data_node_, result(slot), sizeof(uint64_t), offset, work_id(slot));
+                post_data_write(slot);
                 return;
             }
         }
         release(slot);
+    }
+
+    void post_data_write(size_t slot) {
+        const auto offset = rdma::kDataOffset + workers_[slot].lock * sizeof(uint64_t);
+        net_.write(data_node_, result(slot), sizeof(uint64_t), offset, work_id(slot));
     }
 
     void release(size_t slot) {
@@ -273,7 +284,8 @@ private:
             return;
         case Phase::CqlDataWrite:
             if (kind != CompletionKind::Write) break;
-            release(slot);
+            if (--w.writes_remaining) post_data_write(slot);
+            else release(slot);
             return;
         case Phase::CqlDequeue: {
             if (kind != CompletionKind::Read) break;
@@ -417,7 +429,7 @@ private:
     Network& net_;
     NodeId self_, memory_, data_node_;
     Layout layout_;
-    size_t scratch_words_;
+    size_t scratch_words_, critical_section_ops_;
     std::vector<Worker> workers_;
     uint32_t retry_base_ns_;
     std::minstd_rand rng_;

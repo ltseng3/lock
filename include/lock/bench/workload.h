@@ -5,6 +5,8 @@
 #include <random>
 #include <string>
 namespace lock {
+inline constexpr size_t kMaxCriticalSectionOps = 4;
+
 class LockPicker {
 public:
     LockPicker(size_t locks, std::string distribution, uint64_t seed);

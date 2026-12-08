@@ -88,6 +88,21 @@ class TestExperiment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ShiftLock requires an empty"):
             next(cases(dict(suite, backends=["shiftlock"])))
 
+    def test_one_lock_sweep_launches_sequential_write_counts(self):
+        suites = dict(protected_write_suites(3, one_lock=True))
+        self.assertEqual(len(suites), 8)
+        for backend in ("handoff", "declock"):
+            for ops in (0, 1, 2, 4):
+                suite = dict(suites[f"{backend}-cs{ops}-one-lock"], latency_sample_capacity=2000000)
+                validate_fixed_handoff(self.topo, suite)
+                trials = list(cases(suite))
+                self.assertEqual(len(trials), 3)
+                for trial in trials:
+                    self.assertEqual(trial["locks"], 1)
+                    self.assertEqual(trial["outstanding"] * trial["workers"] * len(self.topo.clients), 80)
+                    argv = process_command(self.topo, self.topo.by_id(4), suite, trial)
+                    self.assertIn(f"--critical-section-ops={ops}", argv)
+
     def test_remote_timeout_reports_stage_and_command_output(self):
         node = self.topo.by_id(1)
         failure = subprocess.TimeoutExpired(["ssh"], 30, output=b"configure reached this step")
@@ -257,7 +272,7 @@ class TestExperiment(unittest.TestCase):
                     self.assertEqual(f"--critical-section-ops={ops}" in args,
                                      node.role == "client")
         self.assertEqual(next(cases(self.suite))["critical_section_ops"], 1)
-        for invalid in (-1, 2, True, "0"):
+        for invalid in (-1, 5, True, "0"):
             with self.assertRaises(ValueError):
                 next(cases(dict(self.suite, critical_section_ops=invalid)))
         large = dict(self.suite, locks=10_000)

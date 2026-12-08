@@ -63,8 +63,10 @@ def cases(suite: dict):
             raise ValueError("unsupported lock distribution")
         if workers < 1 or workers > 16 or workers * outstanding > 512:
             raise ValueError("logical workers * outstanding must be 1..512")
-        if backend in EXCLUSIVE_BACKENDS and (critical_section_ops or workers * outstanding > 256):
-            raise ValueError("exclusive baselines require an empty critical section and at most 256 slots per client")
+        if backend in EXCLUSIVE_BACKENDS and workers * outstanding > 256:
+            raise ValueError("exclusive baselines support at most 256 slots per client")
+        if backend == "shiftlock" and critical_section_ops:
+            raise ValueError("ShiftLock requires an empty critical section")
         case = dict(backend=backend, distribution=distribution,
                     workers=workers, outstanding=outstanding, repeat=repeat,
                     locks=locks, critical_section_ops=critical_section_ops,
@@ -178,11 +180,13 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     if smoke:
         return ["./build/lock_rdma_smoke", *common]
     if case["backend"] in EXCLUSIVE_BACKENDS:
+        data_options = ([arg("data-node", topo.replicas[-1])] if case["critical_section_ops"] else [])
         return ["./build/lock_exclusive_bench", arg("id", node.id), arg("peers", topo.peers_arg()),
                 arg("port", topo.tcp_port), arg("ib-port", topo.ib_port), arg("device", topo.device),
                 arg("memory-node", topo.replicas[0]), arg("backend", case["backend"]),
                 arg("workers", case["workers"]), arg("outstanding", case["outstanding"]),
                 arg("locks", case["locks"]), arg("distribution", case["distribution"]),
+                arg("critical-section-ops", case["critical_section_ops"]), *data_options,
                 arg("warmup-seconds", suite["warmup_seconds"]), arg("seconds", suite["duration_seconds"]),
                 arg("timeout-seconds", suite["watchdog_seconds"]), arg("seed", suite["seed"] + case["repeat"]),
                 arg("memory-mib", suite.get("server_memory_mib", 512)),
@@ -469,10 +473,12 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
     exclusive = not smoke and case["backend"] in EXCLUSIVE_BACKENDS
     if exclusive:
-        # Keep the same clients and use the Handoff leader as the single
-        # memory server. Spare replicas do not run idle benchmark clients.
-        active = (*topo.replicas[:1], *topo.clients)
-        topo = replace(topo, replicas=topo.replicas[:1],
+        # Keep locks at the first replica and match fixed Handoff's data target.
+        replicas = topo.replicas[:1]
+        if case["critical_section_ops"]:
+            replicas += topo.replicas[-1:]
+        active = (*replicas, *topo.clients)
+        topo = replace(topo, replicas=replicas,
                        nodes=tuple(node for node in topo.nodes if node.id in active))
     if fixed:
         # Every participant, including the future replacement, gets the same
@@ -498,6 +504,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         + suite["duration_seconds"] + watchdog)
     if exclusive:
         manifest["memory_node"] = topo.replicas[0]
+    if not smoke and case["critical_section_ops"]:
+        manifest["data_node"] = topo.replicas[-1] if exclusive or fixed else topo.replicas[0]
     if remote.dry_run:
         for node in topo.nodes:
             if case.get("resource_mode") == "poll":
@@ -591,6 +599,10 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
+                if exclusive and case["critical_section_ops"] and (
+                        record.get("data_node") != manifest["data_node"] or
+                        record.get("protected_writes") != record["completed"]):
+                    raise ValueError(f"invalid protected-write accounting from node {node_id}")
                 read_percent = case.get("handoff_read_percent", 0)
                 cohort_max = case.get("handoff_local_cohort_max", 0)
                 reads = record.get("protected_reads", 0)

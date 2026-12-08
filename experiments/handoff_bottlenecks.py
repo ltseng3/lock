@@ -189,6 +189,20 @@ def exclusive_quick_suites(repetitions: int, client_count: int):
             yield f"{label}-{workload}", dict(exclusive, **workload_settings, backends=[backend], mu_lanes=1)
 
 
+def protected_write_suites(repetitions: int):
+    base = dict(peak_suites(repetitions))["fixed-publication-16"]
+    handoff = dict(base, outstanding=[4, 16], duration_seconds=4,
+                   server_memory_mib=1024, wait_for_client_exit=True, mu_lanes=2,
+                   fixed_handoff=dict(base["fixed_handoff"], release_markers="leader",
+                                      batch_release_acks=True))
+    declock = {key: value for key, value in handoff.items()
+               if key not in ("fixed_handoff", "handoff_marker_batch")}
+    declock.update(backends=["declock"], mu_lanes=1, read_atomic_depth=4)
+    for ops in (0, 1):
+        for backend, suite in (("handoff", handoff), ("declock", declock)):
+            yield f"{backend}-cs{ops}", dict(suite, critical_section_ops=ops)
+
+
 def write_client_subset(path: Path, source: Path, count: int) -> None:
     topology = json.loads(source.read_text())
     topology["clients"] = topology["clients"][:count]
@@ -230,7 +244,7 @@ def main() -> int:
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--campaign",
                         choices=("bottlenecks", "peak", "recovery", "resources", "fixed-lanes", "lane-compare",
-                                 "retirement-quick", "exclusive-quick"),
+                                 "retirement-quick", "exclusive-quick", "protected-write"),
                         default="bottlenecks", help="Choose the experiment sweep")
     parser.add_argument("--recovery-scenario",
                         choices=("none", "client", "follower", "leader", "client-then-leader",
@@ -312,6 +326,10 @@ def main() -> int:
                 for name, suite in recovery_suites(args.repetitions, topo.clients[-1], len(topo.clients))
                 if not args.recovery_scenario or suite["recovery_study"]["scenario"] == args.recovery_scenario
             )
+    elif args.campaign == "protected-write":
+        if len(Topology.load(args.topology).replicas) != 3:
+            parser.error("the protected-write campaign requires three replicas")
+        selected = protected_write_suites(args.repetitions)
     else:
         selected = (peak_suites if args.campaign == "peak" else suites)(args.repetitions)
 
@@ -345,7 +363,7 @@ def main() -> int:
             suite_file.write_text(json.dumps(dict(suite, name=name), indent=2) + "\n")
             print(f"CAMPAIGN {name}", flush=True)
             argv = [*command, "--suite", str(suite_file), "--skip-deploy", "--skip-build", "--keep-going"]
-            if not resource_campaign:
+            if not resource_campaign and args.campaign != "protected-write":
                 argv.append("--profile-leader")
             if not run_one(argv, output / f"{name}.log", runs):
                 failed.append(name)

@@ -323,6 +323,25 @@ use 10 ms bins aligned approximately across hosts. Promotion gaps use each
 client's monotonic clock. To regenerate plots, pass the trial directories
 that contain `suite.json` to `experiments/plot_recovery.py`:
 
+### Protected-write comparison
+
+```bash
+python3 -u experiments/handoff_bottlenecks.py --campaign protected-write \
+    --topology experiments/topologies/apt8.json
+```
+
+This compares fixed-deadline Handoff and DecLock with empty critical
+sections and with one signaled 8-byte RDMA WRITE per acquisition. Both
+write to the last replica host and wait for the WRITE completion before
+releasing the lock. DecLock stores its lock table on the first replica
+host. Its last replica host only serves data in the write runs.
+
+The campaign uses 1,000 locks, uniform and Zipf 0.99 access, four workers
+per client, and 4 or 16 outstanding requests per worker. The two backends
+use the same client hosts, seeds, and timing. Each trial records completed
+pairs and acquisition and full-pair latency. The final `UPLOAD` line gives
+the archive path.
+
 #### Tuning the exclusive baselines
 
 | Suite key | Default | A/B settings |

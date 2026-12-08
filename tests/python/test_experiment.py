@@ -10,7 +10,7 @@ from cluster import Remote, Topology
 from unittest import mock
 import tempfile
 from run import cases, follower_progress, process_command, run_case, validate_fixed_handoff, wait_for
-from handoff_bottlenecks import recovery_suites
+from handoff_bottlenecks import protected_write_suites, recovery_suites
 
 class TestExperiment(unittest.TestCase):
     def setUp(self):
@@ -61,6 +61,32 @@ class TestExperiment(unittest.TestCase):
                 self.assertFalse(any(arg.startswith(excluded) for arg in argv))
         with self.assertRaisesRegex(ValueError, "read_atomic_depth"):
             next(cases(dict(suite, read_atomic_depth=17)))
+
+    def test_protected_write_comparison_uses_the_same_data_host(self):
+        suites = dict(protected_write_suites(1))
+        for ops in (0, 1):
+            handoff, declock = (suites[f"{backend}-cs{ops}"] for backend in ("handoff", "declock"))
+            for field in ("locks", "workers", "outstanding", "distributions", "seed",
+                          "warmup_seconds", "duration_seconds", "critical_section_ops"):
+                self.assertEqual(handoff[field], declock[field])
+
+        suite = dict(suites["declock-cs1"], latency_sample_capacity=2000000)
+        case = next(cases(suite))
+        with tempfile.TemporaryDirectory() as output, mock.patch("run.start_node") as start:
+            manifest = run_case(Remote("test-user", dry_run=True), self.topo, suite, case,
+                                "/tmp/lock-test", pathlib.Path(output))
+        self.assertEqual(manifest["memory_node"], self.topo.replicas[0])
+        self.assertEqual(manifest["data_node"], self.topo.replicas[-1])
+        self.assertEqual(manifest["nodes"], [1, 3, *self.topo.clients])
+        for call in start.call_args_list:
+            argv = call.args[4]
+            self.assertIn("--critical-section-ops=1", argv)
+            self.assertIn("--data-node=3", argv)
+            peers = next(arg for arg in argv if arg.startswith("--peers="))
+            self.assertNotIn(",2@", peers)
+
+        with self.assertRaisesRegex(ValueError, "ShiftLock requires an empty"):
+            next(cases(dict(suite, backends=["shiftlock"])))
 
     def test_remote_timeout_reports_stage_and_command_output(self):
         node = self.topo.by_id(1)

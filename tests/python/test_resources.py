@@ -57,8 +57,8 @@ class TestResourcePolling(unittest.TestCase):
         self.assertIn("--warmup-seconds=1", command)
         self.assertIn("--seconds=4", command)
         self.assertNotIn("2@10.10.1.2", next(x for x in command if x.startswith("--peers=")))
-        with self.assertRaisesRegex(ValueError, "empty critical section"):
-            next(cases(dict(suite, critical_section_ops=1)))
+        self.assertIn("--critical-section-ops=0", command)
+        self.assertFalse(any(arg.startswith("--data-node=") for arg in command))
 
     def test_resource_modes_pair_seed_and_rotate(self):
         [(name, suite)] = resource_suites(3, 1000, None, quick=True)

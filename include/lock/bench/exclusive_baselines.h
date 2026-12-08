@@ -66,11 +66,12 @@ template<Protocol protocol, class Network = rdma::Transport>
 class Client {
 public:
     Client(Network& net, NodeId memory, size_t workers, Layout layout,
-           uint32_t retry_base_ns = 0, uint64_t seed = 1)
-        : net_(net), self_(net.self()), memory_(memory), layout_(layout),
+           uint32_t retry_base_ns = 0, uint64_t seed = 1, NodeId data_node = 0)
+        : net_(net), self_(net.self()), memory_(memory), data_node_(data_node), layout_(layout),
           scratch_words_(layout.scratch_words()), workers_(workers),
           retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)) {
-        if (!workers || workers > kMaxWorkers || layout.protocol != protocol)
+        if (!workers || workers > kMaxWorkers || layout.protocol != protocol ||
+            (data_node_ && (protocol != Protocol::DecLock || data_node_ == self_)))
             throw std::invalid_argument("invalid exclusive benchmark client layout");
         scratch_ = static_cast<uint64_t*>(
             net_.allocate(workers * scratch_words_ * sizeof(uint64_t), 64));
@@ -109,10 +110,13 @@ public:
             receive(event.peer, event.message);
             return;
         }
-        if (event.peer != memory_ || !event.work_id || event.work_id > workers_.size())
+        if (!event.work_id || event.work_id > workers_.size())
             throw std::runtime_error("unexpected lock work completion");
 
         const size_t slot = static_cast<size_t>(event.work_id - 1);
+        const auto expected_peer = workers_[slot].phase == Phase::CqlDataWrite ? data_node_ : memory_;
+        if (event.peer != expected_peer)
+            throw std::runtime_error("unexpected peer for lock work completion");
         if constexpr (protocol == Protocol::DecLock)
             cql_completion(slot, event.kind);
         else
@@ -151,7 +155,7 @@ public:
 
 private:
     enum class Phase {
-        Idle, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
+        Idle, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDataWrite, CqlDequeue, CqlRefetch,
         ShiftEnqueue, ShiftWaitGrant, ShiftClear, ShiftWaitSuccessor
     };
     struct Worker {
@@ -197,10 +201,25 @@ private:
         }
     }
 
-    void release(size_t slot) {
+    void acquire(size_t slot) {
         auto& w = workers_[slot];
         w.acquired = Clock::now();
+        if constexpr (protocol == Protocol::DecLock) {
+            if (data_node_) {
+                w.phase = Phase::CqlDataWrite;
+                // The enqueue result is no longer needed. Keep this source
+                // registered and untouched until the WRITE completes.
+                *result(slot) = w.ticket + 1;
+                const auto offset = rdma::kDataOffset + w.lock * sizeof(uint64_t);
+                net_.write(data_node_, result(slot), sizeof(uint64_t), offset, work_id(slot));
+                return;
+            }
+        }
+        release(slot);
+    }
 
+    void release(size_t slot) {
+        auto& w = workers_[slot];
         if constexpr (protocol == Protocol::DecLock) {
             w.phase = Phase::CqlDequeue;
             ++counters_.faa;
@@ -236,7 +255,7 @@ private:
                 throw std::runtime_error("CQL ring or ticket overflow");
             w.ticket = head + pending;
             if (!pending) {
-                release(slot);
+                acquire(slot);
                 return;
             }
             w.phase = Phase::CqlPublish;
@@ -249,8 +268,12 @@ private:
         }
         case Phase::CqlPublish:
             if (kind != CompletionKind::Write) break;
-            if (w.grant_seen) release(slot);
+            if (w.grant_seen) acquire(slot);
             else w.phase = Phase::CqlWaitGrant;
+            return;
+        case Phase::CqlDataWrite:
+            if (kind != CompletionKind::Write) break;
+            release(slot);
             return;
         case Phase::CqlDequeue: {
             if (kind != CompletionKind::Read) break;
@@ -326,7 +349,7 @@ private:
                 ++counters_.enqueue_retries;
                 schedule_retry(slot);
             } else if (!old) {
-                release(slot);
+                acquire(slot);
             } else {
                 w.phase = Phase::ShiftWaitGrant;
                 Message next = message(Kind::Next, self_, w.lock, old);
@@ -367,7 +390,7 @@ private:
             if (w.lock != msg.lock_id || w.ticket != msg.position || w.grant_seen)
                 throw std::runtime_error("CQL grant does not name the current request");
             if (w.phase == Phase::CqlPublish) w.grant_seen = true;
-            else if (w.phase == Phase::CqlWaitGrant) release(slot);
+            else if (w.phase == Phase::CqlWaitGrant) acquire(slot);
             else throw std::runtime_error("CQL worker is not awaiting a grant");
         } else {
             const size_t slot = msg.request & kWorkerMask;
@@ -384,7 +407,7 @@ private:
                 if (w.phase == Phase::ShiftWaitSuccessor) shift_grant(slot);
             } else if (kind == Kind::Handoff && w.phase == Phase::ShiftWaitGrant &&
                        w.expected == msg.other) {
-                release(slot);
+                acquire(slot);
             } else {
                 throw std::runtime_error("unexpected ShiftLock notification");
             }
@@ -392,7 +415,7 @@ private:
     }
 
     Network& net_;
-    NodeId self_, memory_;
+    NodeId self_, memory_, data_node_;
     Layout layout_;
     size_t scratch_words_;
     std::vector<Worker> workers_;

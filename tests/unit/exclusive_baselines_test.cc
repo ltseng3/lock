@@ -16,7 +16,7 @@ void expect(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-enum class Verb { Cas, Faa, Dequeue, Read, Write, Send };
+enum class Verb { Cas, Faa, Dequeue, Read, Write, DataWrite, Send };
 struct Work {
     Verb verb;
     NodeId from, to;
@@ -27,6 +27,7 @@ struct Work {
     std::span<uint64_t> prefetch{};
     size_t read_offset = 0;
     Message message{};
+    const uint64_t* source = nullptr;
 };
 
 struct Fabric {
@@ -70,6 +71,11 @@ struct Fabric {
             result.kind = CompletionKind::Write;
             at(w.offset) = w.value;
             break;
+        case Verb::DataWrite:
+            expect(w.to == 4 && w.offset == rdma::kDataOffset, "wrong protected data target");
+            result.kind = CompletionKind::Write;
+            data = *w.source;
+            break;
         case Verb::Send:
             events[w.to].push_back({CompletionKind::Receive, w.from, 0, 0, w.message});
             return;
@@ -91,8 +97,9 @@ struct Fabric {
     }
 
     std::vector<uint64_t> memory;
+    uint64_t data = 0;
     std::deque<Work> work;
-    std::array<std::deque<Completion>, 4> events;
+    std::array<std::deque<Completion>, 5> events;
 };
 
 struct Network {
@@ -124,6 +131,13 @@ struct Network {
         fabric.work.push_back({Verb::Write, node, dest, id, offset, 0, value});
         return true;
     }
+    bool write(NodeId dest, const void* source, size_t length, size_t offset, WorkId id) {
+        expect(length == sizeof(uint64_t), "protected write must be one word");
+        Work item{Verb::DataWrite, node, dest, id, offset};
+        item.source = static_cast<const uint64_t*>(source);
+        fabric.work.push_back(item);
+        return true;
+    }
     void send(NodeId dest, const Message& msg, WorkId id, bool) {
         Work item{Verb::Send, node, dest, id};
         item.message = msg;
@@ -133,9 +147,10 @@ struct Network {
 
 template<Protocol protocol>
 struct Trial {
-    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0)
+    explicit Trial(bool full_ring = false, uint32_t retry_base_ns = 0, NodeId data_node = 0)
         : layout(protocol, 2, full_ring), fabric(layout), a{fabric, 2, {}}, b{fabric, 3, {}},
-          first(a, 1, 1, layout, retry_base_ns), second(b, 1, 1, layout, retry_base_ns) {}
+          first(a, 1, 1, layout, retry_base_ns, 1, data_node),
+          second(b, 1, 1, layout, retry_base_ns, 1, data_node) {}
 
     Layout layout;
     Fabric fabric;
@@ -175,8 +190,8 @@ void uncontended_paths() {
            !sc.enqueue_retries && !sc.peer_sends, "incorrect uncontended ShiftLock verbs");
 }
 
-void cql_delayed_publication() {
-    Trial<Protocol::DecLock> t;
+void cql_delayed_publication(NodeId data_node = 0) {
+    Trial<Protocol::DecLock> t(false, 0, data_node);
     auto& f = t.fabric;
     f.at(t.layout.header(0)) = uint64_t{2} << kRouteBits;
     f.at(t.layout.entry(0, 3)) = (uint64_t{1} << kRouteBits) | (uint64_t{3} << 8);
@@ -187,6 +202,14 @@ void cql_delayed_publication() {
     t.submit_second();
     f.execute(3, Verb::Faa);
     f.deliver(3, CompletionKind::FetchAdd, t.second);
+    if (data_node) {
+        expect(!f.pending(2, Verb::Dequeue) && !f.pending(3, Verb::DataWrite),
+               "DecLock released before the write or let a waiter write");
+        f.execute(2, Verb::DataWrite);
+        expect(f.data == 3 && !f.pending(2, Verb::Dequeue),
+               "DecLock released before consuming the write completion");
+        f.deliver(2, CompletionKind::Write, t.first);
+    }
     f.execute(2, Verb::Dequeue);
     f.deliver(2, CompletionKind::Read, t.first);
     expect(t.first.counters().refetches == 1 && !f.pending(2, Verb::Send),
@@ -199,8 +222,15 @@ void cql_delayed_publication() {
     f.deliver(2, CompletionKind::Read, t.first);
     f.execute(2, Verb::Send);
     f.deliver(3, CompletionKind::Receive, t.second);
-    expect(!f.pending(3, Verb::Dequeue), "CQL worker reused its slot before the publish CQE");
+    expect(!f.pending(3, Verb::Dequeue) && !f.pending(3, Verb::DataWrite),
+           "CQL worker reused its slot before the publish CQE");
     f.deliver(3, CompletionKind::Write, t.second);
+    if (data_node) {
+        expect(!f.pending(3, Verb::Dequeue), "handoff skipped the protected write");
+        f.execute(3, Verb::DataWrite);
+        f.deliver(3, CompletionKind::Write, t.second);
+        expect(f.data == 4, "successor did not update the protected word");
+    }
     f.execute(3, Verb::Dequeue);
     f.deliver(3, CompletionKind::Read, t.second);
     expect(t.first.finished().size() == 1 && t.second.finished().size() == 1 &&
@@ -255,6 +285,7 @@ void shift_delayed_successor(bool notify_early, uint32_t retry_base_ns) {
 int main() {
     uncontended_paths();
     cql_delayed_publication();
+    cql_delayed_publication(4);
     shift_delayed_successor(false, 0);
     shift_delayed_successor(false, 1000);
     shift_delayed_successor(true, 1000);

@@ -30,7 +30,7 @@ def latency_label(microseconds, _position):
     return f"{microseconds:g} µs"
 
 
-def plot(directory):
+def read_sweep(directory):
     groups = defaultdict(list)
     counts_per_host = set()
     with (directory / "summary.csv").open(newline="") as stream:
@@ -59,13 +59,17 @@ def plot(directory):
     points = {key: (median(float(row["operations_per_second"]) for row in rows) / 1e6,
                     median(float(row["worst_client_p99_us"]) for row in rows))
               for key, rows in groups.items()}
+    return orders, mixes, loads, points, next(iter(counts_per_host)), next(iter(repeats))
+
+
+def plot(directory):
+    orders, mixes, loads, points, operations, repeats = read_sweep(directory)
     limits = {}
     for mix in mixes:
         xs, ys = zip(*(point for key, point in points.items() if key[2] == mix))
         limits[mix] = (max(xs) * 1.05, min(ys) / 1.15, max(ys) * 1.15)
     for order in orders:
-        plot_order(directory, order, mixes, loads, points, limits,
-                   next(iter(counts_per_host)), next(iter(repeats)))
+        plot_order(directory, order, mixes, loads, points, limits, operations, repeats)
 
 
 def plot_order(directory, order, mixes, loads, points, limits, operations, repeats):

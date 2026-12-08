@@ -525,7 +525,7 @@ def main():
         if len(mixes) != len(set(mixes)) or len(rank_orders) != len(set(rank_orders)):
             parser.error("sweep update mixes and Zipf rank orders must be distinct")
         cases = list(latency_plan(writers, loads, repeats, args.first_port, mixes, rank_orders))
-        plot_script = "plot_latency_sweep.py"
+        plot_scripts = ("plot_latency_sweep.py", "plot_sherman_paper.py")
     else:
         if args.sweep_load or args.sweep_update_percent or args.zipf_rank_order:
             parser.error("sweep loads, update mixes, and Zipf rank orders require --latency-sweep")
@@ -550,7 +550,7 @@ def main():
             parser.error(f"--outstanding-per-client must be between 1 and {min(MAX_OUTSTANDING, operations)}")
         cases = [Case(*entry, writers, outstanding)
                  for entry in plan(backends, workloads, caps, repeats, args.first_port)]
-        plot_script = "plot_sherman.py"
+        plot_scripts = ("plot_sherman.py",)
     if args.build_jobs < 1 or args.build_timeout < 1:
         parser.error("build jobs and build timeout must be positive")
     if not 1024 <= args.first_port or args.first_port + 2 * len(cases) > 65536:
@@ -576,7 +576,8 @@ def main():
     meta = out / "metadata"
     meta.mkdir()
     shutil.copyfile(args.topology, meta / "topology.json")
-    shutil.copyfile(HERE / plot_script, out / plot_script)
+    for script in plot_scripts:
+        shutil.copyfile(HERE / script, out / script)
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
     patch = hashlib.sha256((HERE / "upstream.patch").read_bytes()).hexdigest()
@@ -628,7 +629,8 @@ def main():
                     writer.writeheader()
                 writer.writerow(row)
                 stream.flush()
-        subprocess.run([sys.executable, str(HERE / plot_script), str(out)], check=True)
+        for script in plot_scripts:
+            subprocess.run([sys.executable, str(out / script), str(out)], check=True)
     except BaseException as exc:
         write_json(meta / "status.json", {"valid_trials": len(rows), "error": str(exc)})
         raise
